@@ -1,292 +1,400 @@
 """
-Entity and Relation Extraction Module
+Entity and relationship extraction module using local LLMs.
 
-Uses local LLMs to extract entities and relationships from text chunks.
-Creates graph nodes and edges for knowledge representation.
+This module provides functionality to extract entities and their relationships
+from text chunks using local language models via Ollama.
 """
 
+import os
 import json
-from typing import List, Dict, Any, Tuple, Set
-import yaml
-from pathlib import Path
-import subprocess
+import logging
+import asyncio
+import aiohttp
 import sys
+from typing import List, Dict, Any, Optional, Tuple
+from dataclasses import dataclass
+import re
+
+# Add parent directory to path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from config import get_config
+
+logger = logging.getLogger(__name__)
 
 
-def load_config() -> Dict[str, Any]:
+@dataclass
+class Entity:
+    """Represents an extracted entity."""
+    name: str
+    type: str
+    confidence: float
+    chunk_id: str
+    source_text: str
+    position: Optional[Tuple[int, int]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert entity to dictionary."""
+        return {
+            "name": self.name,
+            "type": self.type,
+            "confidence": self.confidence,
+            "chunk_id": self.chunk_id,
+            "source_text": self.source_text,
+            "position": self.position
+        }
+
+
+@dataclass
+class Relationship:
+    """Represents a relationship between entities."""
+    subject: str
+    predicate: str
+    object: str
+    confidence: float
+    chunk_id: str
+    source_text: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert relationship to dictionary."""
+        return {
+            "subject": self.subject,
+            "predicate": self.predicate,
+            "object": self.object,
+            "confidence": self.confidence,
+            "chunk_id": self.chunk_id,
+            "source_text": self.source_text
+        }
+
+
+class EntityExtractor:
     """
-    Load configuration from config.yaml
+    Extract entities and relationships from text using local LLMs.
 
-    Returns:
-        Dict containing configuration parameters
+    This class uses Ollama to perform entity recognition and relationship
+    extraction from text chunks in a local environment.
     """
-    config_path = Path(__file__).parent.parent / "config.yaml"
-    with open(config_path, 'r') as f:
-        return yaml.safe_load(f)
+
+    def __init__(self, config_path: Optional[str] = None):
+        """
+        Initialize the entity extractor.
+
+        Args:
+            config_path: Path to configuration file
+        """
+        self.config = get_config(config_path)
+        self.base_url = self.config.llm.base_url.rstrip('/')
+        self.entity_model = self.config.llm.entity_model
+        self.timeout = self.config.llm.timeout
+
+        # Entity type patterns for validation
+        self.entity_types = {
+            "PERSON", "ORGANIZATION", "LOCATION", "DATE", "TIME",
+            "MONEY", "PERCENT", "PRODUCT", "EVENT", "CONCEPT",
+            "TECHNOLOGY", "LANGUAGE", "FRAMEWORK", "TOOL"
+        }
+
+        self.relationship_types = set(self.config.entities.relationship_types)
+
+    async def extract_entities(self, chunks: List[Dict[str, Any]]) -> List[Entity]:
+        """
+        Extract entities from text chunks.
+
+        Args:
+            chunks: List of text chunks with metadata
+
+        Returns:
+            List of extracted entities
+        """
+        entities = []
+
+        # Process chunks in batches for better performance
+        batch_size = 10
+        for i in range(0, len(chunks), batch_size):
+            batch = chunks[i:i + batch_size]
+
+            # Process batch concurrently
+            tasks = [self._extract_entities_from_chunk(chunk) for chunk in batch]
+            batch_entities = await asyncio.gather(*tasks, return_exceptions=True)
+
+            for result in batch_entities:
+                if isinstance(result, Exception):
+                    logger.error(f"Error extracting entities: {result}")
+                    continue
+
+                entities.extend(result)
+
+        logger.info(f"Extracted {len(entities)} entities from {len(chunks)} chunks")
+        return entities
+
+    async def extract_relationships(self, chunks: List[Dict[str, Any]]) -> List[Relationship]:
+        """
+        Extract relationships from text chunks.
+
+        Args:
+            chunks: List of text chunks with metadata
+
+        Returns:
+            List of extracted relationships
+        """
+        relationships = []
+
+        # Process chunks in batches
+        batch_size = 10
+        for i in range(0, len(chunks), batch_size):
+            batch = chunks[i:i + batch_size]
+
+            tasks = [self._extract_relationships_from_chunk(chunk) for chunk in batch]
+            batch_relationships = await asyncio.gather(*tasks, return_exceptions=True)
+
+            for result in batch_relationships:
+                if isinstance(result, Exception):
+                    logger.error(f"Error extracting relationships: {result}")
+                    continue
+
+                relationships.extend(result)
+
+        logger.info(f"Extracted {len(relationships)} relationships from {len(chunks)} chunks")
+        return relationships
+
+    async def _extract_entities_from_chunk(self, chunk: Dict[str, Any]) -> List[Entity]:
+        """Extract entities from a single chunk."""
+        text = chunk.get("text", "")
+        chunk_id = chunk.get("chunk_id", "unknown")
+
+        if not text.strip():
+            return []
+
+        try:
+            # Create entity extraction prompt
+            prompt = self._create_entity_prompt(text)
+
+            # Call Ollama API
+            entities_data = await self._call_ollama(prompt, self.entity_model)
+
+            if not entities_data:
+                return []
+
+            # Parse response
+            entities = self._parse_entity_response(entities_data, chunk_id, text)
+
+            # Filter by confidence threshold
+            entities = [e for e in entities if e.confidence >= self.config.entities.min_confidence]
+
+            # Limit number of entities per chunk
+            max_entities = self.config.entities.max_entities_per_chunk
+            if len(entities) > max_entities:
+                # Sort by confidence and keep top entities
+                entities = sorted(entities, key=lambda x: x.confidence, reverse=True)[:max_entities]
+
+            return entities
+
+        except Exception as e:
+            logger.error(f"Error extracting entities from chunk {chunk_id}: {e}")
+            return []
+
+    async def _extract_relationships_from_chunk(self, chunk: Dict[str, Any]) -> List[Relationship]:
+        """Extract relationships from a single chunk."""
+        text = chunk.get("text", "")
+        chunk_id = chunk.get("chunk_id", "unknown")
+
+        if not text.strip():
+            return []
+
+        try:
+            # Create relationship extraction prompt
+            prompt = self._create_relationship_prompt(text)
+
+            # Call Ollama API
+            relationships_data = await self._call_ollama(prompt, self.entity_model)
+
+            if not relationships_data:
+                return []
+
+            # Parse response
+            relationships = self._parse_relationship_response(relationships_data, chunk_id, text)
+
+            # Filter by confidence threshold
+            relationships = [r for r in relationships if r.confidence >= self.config.entities.min_confidence]
+
+            return relationships
+
+        except Exception as e:
+            logger.error(f"Error extracting relationships from chunk {chunk_id}: {e}")
+            return []
+
+    def _create_entity_prompt(self, text: str) -> str:
+        """Create prompt for entity extraction."""
+        return f"""Extract all named entities from the following text. Return them as a JSON array of objects with 'name', 'type', and 'confidence' fields.
+
+Entity types: PERSON, ORGANIZATION, LOCATION, DATE, TIME, MONEY, PERCENT, PRODUCT, EVENT, CONCEPT, TECHNOLOGY, LANGUAGE, FRAMEWORK, TOOL
+
+Text: {text}
+
+Return only valid JSON array, no other text:"""
+
+    def _create_relationship_prompt(self, text: str) -> str:
+        """Create prompt for relationship extraction."""
+        return f"""Extract relationships between entities in the following text. Return them as a JSON array of objects with 'subject', 'predicate', 'object', and 'confidence' fields.
+
+Relationship types: {', '.join(self.relationship_types)}
+
+Text: {text}
+
+Return only valid JSON array, no other text:"""
+
+    async def _call_ollama(self, prompt: str, model: str) -> Optional[Dict[str, Any]]:
+        """Call Ollama API for text generation."""
+        url = f"{self.base_url}/api/generate"
+
+        payload = {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+            "options": {
+                "temperature": self.config.llm.temperature,
+                "num_predict": self.config.llm.max_tokens
+            }
+        }
+
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
+                async with session.post(url, json=payload) as response:
+                    if response.status == 200:
+                        result = await response.json()
+                        response_text = result.get("response", "")
+
+                        # Try to parse JSON response
+                        try:
+                            return json.loads(response_text)
+                        except json.JSONDecodeError:
+                            logger.warning(f"Failed to parse JSON response: {response_text}")
+                            return None
+                    else:
+                        logger.error(f"Ollama API error: {response.status} - {await response.text()}")
+                        return None
+
+        except asyncio.TimeoutError:
+            logger.error(f"Timeout calling Ollama API for model {model}")
+            return None
+        except Exception as e:
+            logger.error(f"Error calling Ollama API: {e}")
+            return None
+
+    def _parse_entity_response(self, response: Dict[str, Any], chunk_id: str, source_text: str) -> List[Entity]:
+        """Parse entity extraction response."""
+        entities = []
+
+        try:
+            entities_list = response if isinstance(response, list) else response.get("entities", [])
+
+            for entity_data in entities_list:
+                if not isinstance(entity_data, dict):
+                    continue
+
+                name = entity_data.get("name", "").strip()
+                entity_type = entity_data.get("type", "").strip().upper()
+                confidence = float(entity_data.get("confidence", 0.0))
+
+                if name and entity_type in self.entity_types and confidence > 0:
+                    entity = Entity(
+                        name=name,
+                        type=entity_type,
+                        confidence=confidence,
+                        chunk_id=chunk_id,
+                        source_text=source_text
+                    )
+                    entities.append(entity)
+
+        except Exception as e:
+            logger.error(f"Error parsing entity response: {e}")
+
+        return entities
+
+    def _parse_relationship_response(self, response: Dict[str, Any], chunk_id: str, source_text: str) -> List[Relationship]:
+        """Parse relationship extraction response."""
+        relationships = []
+
+        try:
+            relationships_list = response if isinstance(response, list) else response.get("relationships", [])
+
+            for rel_data in relationships_list:
+                if not isinstance(rel_data, dict):
+                    continue
+
+                subject = rel_data.get("subject", "").strip()
+                predicate = rel_data.get("predicate", "").strip()
+                obj = rel_data.get("object", "").strip()
+                confidence = float(rel_data.get("confidence", 0.0))
+
+                if subject and predicate and obj and confidence > 0:
+                    relationship = Relationship(
+                        subject=subject,
+                        predicate=predicate,
+                        object=obj,
+                        confidence=confidence,
+                        chunk_id=chunk_id,
+                        source_text=source_text
+                    )
+                    relationships.append(relationship)
+
+        except Exception as e:
+            logger.error(f"Error parsing relationship response: {e}")
+
+        return relationships
+
+    def extract_entities_sync(self, chunks: List[Dict[str, Any]]) -> List[Entity]:
+        """Synchronous version of entity extraction."""
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        return loop.run_until_complete(self.extract_entities(chunks))
+
+    def extract_relationships_sync(self, chunks: List[Dict[str, Any]]) -> List[Relationship]:
+        """Synchronous version of relationship extraction."""
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        return loop.run_until_complete(self.extract_relationships(chunks))
 
 
-def extract_entities_relations_ollama(text: str, model_name: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """
-    Extract entities and relations using Ollama local LLM
+def main():
+    """Example usage of the EntityExtractor."""
+    logging.basicConfig(level=logging.INFO)
 
-    Args:
-        text: Text chunk to analyze
-        model_name: Ollama model name to use
+    extractor = EntityExtractor()
 
-    Returns:
-        Tuple of (entities, relations) lists
-    """
-    # Prompt for entity and relation extraction
-    prompt = f"""
-Analyze the following text and extract:
-
-1. ENTITIES: Important nouns/concepts that represent things, people, places, or concepts. Each entity should have:
-   - name: The entity name (short, clean string)
-   - type: Entity category (Person, Organization, Location, Concept, Event, etc.)
-   - description: Brief 1-2 sentence description
-
-2. RELATIONS: Relationships between entities. Each relation should have:
-   - source: Source entity name (must match exactly an entity above)
-   - target: Target entity name (must match exactly an entity above)
-   - relationship: Type of relationship (works_at, located_in, part_of, causes, etc.)
-   - description: Brief explanation of the relationship
-
-Format your response as valid JSON with "entities" and "relations" arrays.
-Only use entities mentioned in the text, and only create relations if both entities exist.
-
-Text to analyze:
-{text}
-
-JSON Response:"""
+    # Example text for testing
+    sample_chunks = [
+        {
+            "text": "John Smith works at OpenAI and is developing GPT-4. He lives in San Francisco.",
+            "chunk_id": "sample_chunk_1"
+        }
+    ]
 
     try:
-        # Call Ollama CLI
-        result = subprocess.run(
-            ['ollama', 'run', model_name],
-            input=prompt,
-            text=True,
-            capture_output=True,
-            timeout=60  # 60 second timeout
-        )
+        # Extract entities
+        entities = extractor.extract_entities_sync(sample_chunks)
+        print(f"Extracted {len(entities)} entities:")
+        for entity in entities:
+            print(f"  - {entity.name} ({entity.type}): {entity.confidence:.2f}")
 
-        if result.returncode != 0:
-            print(f"Ollama error: {result.stderr}")
-            return [], []
+        # Extract relationships
+        relationships = extractor.extract_relationships_sync(sample_chunks)
+        print(f"\nExtracted {len(relationships)} relationships:")
+        for rel in relationships:
+            print(f"  - {rel.subject} --{rel.predicate}--> {rel.object} ({rel.confidence:.2f})")
 
-        # Parse JSON response
-        response = result.stdout.strip()
-
-        # Find JSON part (Ollama might add extra text)
-        json_start = response.find('{')
-        json_end = response.rfind('}') + 1
-
-        if json_start == -1 or json_end == -1:
-            print(f"No JSON found in response: {response}")
-            return [], []
-
-        json_str = response[json_start:json_end]
-
-        try:
-            data = json.loads(json_str)
-            entities = data.get('entities', [])
-            relations = data.get('relations', [])
-        except json.JSONDecodeError as e:
-            print(f"JSON parse error: {e}, response: {json_str}")
-            entities, relations = [], []
-
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        print(f"Ollama not available: {e}")
-        print("Falling back to rule-based extraction")
-        entities, relations = fallback_extraction(text)
-
-    return entities, relations
-
-
-def fallback_extraction(text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """
-    Simple rule-based entity and relation extraction as fallback
-
-    Args:
-        text: Text to analyze
-
-    Returns:
-        Tuple of (entities, relations) lists
-    """
-    entities = []
-    relations = []
-
-    # Simple entity extraction based on capitalization patterns
-    words = text.split()
-    potential_entities = []
-
-    for word in words:
-        word = word.strip('.,!?;:"\'()[]')
-        if word and word[0].isupper() and len(word) > 3:
-            potential_entities.append(word)
-
-    # Remove duplicates while preserving order
-    seen = set()
-    unique_entities = []
-    for entity in potential_entities:
-        if entity not in seen:
-            unique_entities.append(entity)
-            seen.add(entity)
-
-    # Create entities
-    for i, entity_name in enumerate(unique_entities[:10]):  # Limit to 10 entities
-        entities.append({
-            'name': entity_name,
-            'type': 'Concept',  # Default type
-            'description': f"Entity mentioned in the text: {entity_name}"
-        })
-
-    # Simple relation extraction (just between consecutive entities)
-    for i in range(len(unique_entities) - 1):
-        relations.append({
-            'source': unique_entities[i],
-            'target': unique_entities[i + 1],
-            'relationship': 'related_to',
-            'description': f"Sequential relationship between {unique_entities[i]} and {unique_entities[i + 1]}"
-        })
-
-    return entities, relations
-
-
-def clean_entity_name(name: str) -> str:
-    """
-    Clean and normalize entity name
-
-    Args:
-        name: Raw entity name
-
-    Returns:
-        Cleaned entity name
-    """
-    return name.strip().lower().replace(' ', '_').replace('-', '_')
-
-
-def validate_relations(entities: List[Dict[str, Any]], relations: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """
-    Validate that relations only reference existing entities
-
-    Args:
-        entities: List of entity dicts
-        relations: List of relation dicts
-
-    Returns:
-        Filtered entities and relations
-    """
-    entity_names = set(clean_entity_name(e['name']) for e in entities)
-
-    validated_relations = []
-    for relation in relations:
-        source_clean = clean_entity_name(relation['source'])
-        target_clean = clean_entity_name(relation['target'])
-
-        if source_clean in entity_names and target_clean in entity_names:
-            validated_relations.append(relation)
-
-    return entities, validated_relations
-
-
-def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Remove duplicate entities, keeping the first occurrence
-
-    Args:
-        entities: List of entity dicts
-
-    Returns:
-        Deduplicated entity list
-    """
-    seen = set()
-    unique_entities = []
-
-    for entity in entities:
-        name_key = clean_entity_name(entity['name'])
-        if name_key not in seen:
-            unique_entities.append(entity)
-            seen.add(name_key)
-
-    return unique_entities
-
-
-def process_chunk_entities_relations(chunk_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Extract entities and relations from a single text chunk
-
-    Args:
-        chunk_data: Chunk data with 'content' field
-
-    Returns:
-        Chunk data augmented with entities and relations
-    """
-    config = load_config()
-    text = chunk_data['content']
-
-    # Extract using configured method
-    entities, relations = extract_entities_relations_ollama(text, config['extraction_model'])
-
-    # Validate relations
-    entities, relations = validate_relations(entities, relations)
-
-    # Deduplicate entities
-    entities = deduplicate_entities(entities)
-
-    # Add to chunk data
-    chunk_data['entities'] = entities
-    chunk_data['relations'] = relations
-
-    return chunk_data
-
-
-def process_all_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Process all text chunks to extract entities and relations
-
-    Args:
-        chunks: List of text chunks
-
-    Returns:
-        Chunks augmented with entities and relations
-    """
-    processed_chunks = []
-
-    for i, chunk in enumerate(chunks):
-        print(f"Processing chunk {i+1}/{len(chunks)} (id: {chunk['id']})")
-
-        try:
-            processed_chunk = process_chunk_entities_relations(chunk)
-            processed_chunks.append(processed_chunk)
-        except Exception as e:
-            print(f"Error processing chunk {chunk['id']}: {e}")
-            # Add empty entities/relations if processing fails
-            chunk['entities'] = []
-            chunk['relations'] = []
-            processed_chunks.append(chunk)
-
-    return processed_chunks
+    except Exception as e:
+        print(f"Error: {e}")
 
 
 if __name__ == "__main__":
-    # Example usage
-    from parse_docs import process_documents
-
-    # Get some chunks to process
-    chunks = process_documents()[:5]  # Process first 5 chunks
-
-    if chunks:
-        print("Processing chunks for entity/relation extraction...")
-        processed = process_all_chunks(chunks)
-
-        print(f"\nSample processed chunk:")
-        chunk = processed[0]
-        print(f"Text: {chunk['content'][:200]}...")
-        print(f"Entities ({len(chunk['entities'])}):")
-        for entity in chunk['entities'][:3]:
-            print(f"  - {entity['name']} ({entity['type']}): {entity['description']}")
-        print(f"Relations ({len(chunk['relations'])}):")
-        for relation in chunk['relations'][:2]:
-            print(f"  - {relation['source']} --[{relation['relationship']}]--> {relation['target']}")
-    else:
-        print("No chunks available for processing")
+    main()

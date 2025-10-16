@@ -1,11 +1,42 @@
-fastapi
-uvicorn[standard]
-sentence-transformers
-torch
-transformers
-networkx
-pyvis
-pdfminer.six
-markdown
-yaml
-helixdb
+# Core dependencies
+fastapi==0.104.1
+uvicorn==0.24.0
+pydantic==2.5.0
+pyyaml==6.0.1
+
+# Document processing
+unstructured[local-inference]==0.11.2
+pdfminer.six==20221105
+python-docx==1.1.0
+openpyxl==3.1.2
+python-pptx==0.6.23
+
+# Machine Learning & NLP
+torch==2.1.1
+transformers==4.35.2
+sentence-transformers==2.2.2
+tokenizers==0.15.0
+
+# Database
+helixdb-python==0.1.0
+
+# Graph processing
+networkx==3.2.1
+pyvis==0.3.2
+
+# HTTP client
+httpx==0.25.2
+aiohttp==3.9.1
+
+# Utilities
+numpy==1.26.2
+pandas==2.1.4
+tqdm==4.66.1
+colorama==0.4.6
+
+# Development
+pytest==7.4.3
+pytest-asyncio==0.21.1
+black==23.11.0
+isort==5.12.0
+flake8==6.1.0

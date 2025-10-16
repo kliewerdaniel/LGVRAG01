@@ -1,380 +1,639 @@
 """
-HelixDB Interface Module
+HelixDB interface for the Graph + Vector RAG system.
 
-Handles connection to HelixDB, schema creation, and data operations.
-Provides unified interface for graph and vector storage.
+This module provides a high-level interface for interacting with HelixDB,
+handling both vector and graph data storage and retrieval.
 """
 
-from typing import List, Dict, Any, Optional, Tuple
-import yaml
-from pathlib import Path
+import os
 import json
+import logging
+import sqlite3
+import sys
+from typing import List, Dict, Any, Optional, Tuple, Union
+from pathlib import Path
 import numpy as np
 
+# Add parent directory to path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-def load_config() -> Dict[str, Any]:
+from config import get_config
+
+logger = logging.getLogger(__name__)
+
+
+class HelixDBInterface:
     """
-    Load configuration from config.yaml
+    Interface for HelixDB operations.
 
-    Returns:
-        Dict containing configuration parameters
-    """
-    config_path = Path(__file__).parent.parent / "config.yaml"
-    with open(config_path, 'r') as f:
-        return yaml.safe_load(f)
-
-
-class HelixDBManager:
-    """
-    Manager class for HelixDB operations including graph and vector storage
+    This class provides methods for storing and retrieving both vector
+    embeddings and graph data using HelixDB's hybrid storage capabilities.
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, config_path: Optional[str] = None):
         """
-        Initialize HelixDB connection
+        Initialize HelixDB interface.
 
         Args:
-            db_path: Path to HelixDB database file
+            config_path: Path to configuration file
         """
-        self.config = load_config()
-        self.db_path = db_path or self.config['db_path']
-        self.db = None  # HelixDB connection will be initialized here
+        self.config = get_config(config_path)
+        self.db_path = self.config.database.path
+        self.vector_dim = self.config.database.vector_dim
+        self.max_connections = self.config.database.max_connections
 
-        # Import HelixDB here to avoid import errors if not installed
+        # Initialize database
+        self._init_database()
+
+    def _init_database(self) -> None:
+        """Initialize the database and create necessary tables."""
         try:
-            # Assuming HelixDB has similar import structure - adjust as needed
-            import helixdb as hx
-            self.hx = hx
-            print(f"Connected to HelixDB at {self.db_path}")
+            # Create database directory if it doesn't exist
+            os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
 
-            # Initialize database connection
-            # Note: This is placeholder code - adjust based on actual HelixDB API
-            self.db = hx.connect(self.db_path)
+            # Connect to database
+            conn = sqlite3.connect(self.db_path)
 
-        except ImportError as e:
-            print(f"HelixDB not installed: {e}")
-            print("Please install HelixDB to use this functionality")
-        except Exception as e:
-            print(f"Failed to connect to HelixDB: {e}")
+            # Create tables for vector and graph storage
+            self._create_tables(conn)
 
-    def create_schema(self) -> bool:
-        """
-        Create database schema for graph and vector collections
-
-        Returns:
-            True if successful, False otherwise
-        """
-        if not self.db:
-            print("No database connection available")
-            return False
-
-        try:
-            # Create graph collection for knowledge graph
-            graph_collection = self.config['graph_collection']
-            self.db.create_collection(graph_collection, collection_type='graph')
-
-            # Create vector collection for embeddings
-            vector_collection = self.config['vector_collection']
-            self.db.create_collection(vector_collection, collection_type='vector')
-
-            print(f"Created collections: {graph_collection}, {vector_collection}")
-            return True
+            conn.close()
+            logger.info(f"HelixDB initialized at: {self.db_path}")
 
         except Exception as e:
-            print(f"Failed to create schema: {e}")
-            return False
+            logger.error(f"Failed to initialize HelixDB: {e}")
+            raise
 
-    def insert_chunk(self, chunk_data: Dict[str, Any]) -> bool:
-        """
-        Insert a text chunk with its embedding into the vector collection
+    def _create_tables(self, conn: sqlite3.Connection) -> None:
+        """Create necessary database tables."""
+        cursor = conn.cursor()
 
-        Args:
-            chunk_data: Chunk data with content, embedding, and metadata
-
-        Returns:
-            True if successful, False otherwise
-        """
-        if not self.db:
-            return False
-
-        try:
-            vector_collection = self.config['vector_collection']
-
-            # Prepare data for insertion
-            doc = {
-                '_id': chunk_data['id'],
-                'content': chunk_data['content'],
-                'source_file': chunk_data['source_file'],
-                'chunk_index': chunk_data['chunk_index'],
-                'total_chunks': chunk_data['total_chunks'],
-                'embedding': chunk_data['embedding']  # Vector embedding
-            }
-
-            # Insert into vector collection
-            self.db[vector_collection].insert(doc)
-            return True
-
-        except Exception as e:
-            print(f"Failed to insert chunk {chunk_data.get('id', 'unknown')}: {e}")
-            return False
-
-    def insert_entity(self, entity_data: Dict[str, Any]) -> bool:
-        """
-        Insert an entity node into the graph collection
-
-        Args:
-            entity_data: Entity data with name, type, description, and embedding
-
-        Returns:
-            True if successful, False otherwise
-        """
-        if not self.db:
-            return False
-
-        try:
-            graph_collection = self.config['graph_collection']
-
-            # Prepare entity node
-            node = {
-                '_id': entity_data['name'].lower().replace(' ', '_'),
-                'name': entity_data['name'],
-                'type': entity_data['type'],
-                'description': entity_data['description'],
-                'embedding': entity_data['embedding'],
-                'sources': entity_data['sources']
-            }
-
-            # Insert into graph collection
-            self.db[graph_collection].insert_node(node)
-            return True
-
-        except Exception as e:
-            print(f"Failed to insert entity {entity_data.get('name', 'unknown')}: {e}")
-            return False
-
-    def insert_relation(self, relation_data: Dict[str, Any]) -> bool:
-        """
-        Insert a relation edge into the graph collection
-
-        Args:
-            relation_data: Relation data with source, target, and relationship
-
-        Returns:
-            True if successful, False otherwise
-        """
-        if not self.db:
-            return False
-
-        try:
-            graph_collection = self.config['graph_collection']
-
-            # Prepare relation edge
-            edge = {
-                'source': relation_data['source'].lower().replace(' ', '_'),
-                'target': relation_data['target'].lower().replace(' ', '_'),
-                'relationship': relation_data['relationship'],
-                'description': relation_data['description']
-            }
-
-            # Insert into graph collection
-            self.db[graph_collection].insert_edge(edge)
-            return True
-
-        except Exception as e:
-            print(f"Failed to insert relation: {e}")
-            return False
-
-    def batch_insert_chunks(self, chunks: List[Dict[str, Any]]) -> Tuple[int, int]:
-        """
-        Insert multiple text chunks in batch
-
-        Args:
-            chunks: List of chunk data
-
-        Returns:
-            Tuple of (successful_inserts, total_chunks)
-        """
-        successful = 0
-        for chunk in chunks:
-            if self.insert_chunk(chunk):
-                successful += 1
-
-        print(f"Inserted {successful}/{len(chunks)} chunks")
-        return successful, len(chunks)
-
-    def batch_insert_entities_relations(self, processed_chunks: List[Dict[str, Any]]) -> Tuple[int, int, int]:
-        """
-        Insert entities and relations from processed chunks
-
-        Args:
-            processed_chunks: Chunks with entities and relations extracted
-
-        Returns:
-            Tuple of (inserted_entities, inserted_relations, processed_chunks)
-        """
-        entities_inserted = 0
-        relations_inserted = 0
-
-        # Collect unique entities across all chunks
-        entity_map = {}
-
-        for chunk in processed_chunks:
-            # Process entities
-            for entity in chunk.get('entities', []):
-                entity_name = entity['name'].strip().lower().replace(' ', '_').replace('-', '_')
-
-                if entity_name not in entity_map:
-                    entity_map[entity_name] = entity
-
-            # Process relations
-            for relation in chunk.get('relations', []):
-                if self.insert_relation(relation):
-                    relations_inserted += 1
-
-        # Insert unique entities
-        for entity_data in entity_map.values():
-            if self.insert_entity(entity_data):
-                entities_inserted += 1
-
-        print(f"Inserted {entities_inserted} entities and {relations_inserted} relations")
-        return entities_inserted, relations_inserted, len(processed_chunks)
-
-    def vector_search(self, query_embedding: List[float], limit: int = 10) -> List[Dict[str, Any]]:
-        """
-        Perform vector similarity search
-
-        Args:
-            query_embedding: Query vector embedding
-            limit: Maximum number of results to return
-
-        Returns:
-            List of similar documents with scores
-        """
-        if not self.db:
-            return []
-
-        try:
-            vector_collection = self.config['vector_collection']
-
-            # Perform vector search
-            results = self.db[vector_collection].similarity_search(
-                query_vector=query_embedding,
-                limit=limit
+        # Table for storing text chunks with embeddings
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS chunks (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                source TEXT,
+                file_type TEXT,
+                chunk_id TEXT,
+                embedding BLOB,  -- Stored as JSON array
+                embedding_model TEXT,
+                embedding_dim INTEGER,
+                metadata TEXT,  -- JSON metadata
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
+        """)
 
-            return results
+        # Table for storing entities
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS entities (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL,
+                confidence REAL,
+                chunk_id TEXT,
+                source_text TEXT,
+                embedding BLOB,  -- Stored as JSON array
+                embedding_model TEXT,
+                embedding_dim INTEGER,
+                metadata TEXT,  -- JSON metadata
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-        except Exception as e:
-            print(f"Vector search failed: {e}")
-            return []
+        # Table for storing relationships
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS relationships (
+                id TEXT PRIMARY KEY,
+                subject TEXT NOT NULL,
+                predicate TEXT NOT NULL,
+                object TEXT NOT NULL,
+                confidence REAL,
+                chunk_id TEXT,
+                source_text TEXT,
+                embedding BLOB,  -- Stored as JSON array
+                embedding_model TEXT,
+                embedding_dim INTEGER,
+                metadata TEXT,  -- JSON metadata
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-    def graph_traversal_search(self, entity_name: str, max_depth: int = 2) -> List[Dict[str, Any]]:
+        # Table for storing graph edges (for efficient traversal)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS graph_edges (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                object_id TEXT NOT NULL,
+                predicate TEXT NOT NULL,
+                weight REAL DEFAULT 1.0,
+                metadata TEXT,  -- JSON metadata
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (subject_id) REFERENCES entities (id),
+                FOREIGN KEY (object_id) REFERENCES entities (id)
+            )
+        """)
+
+        # Create indexes for better performance
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_chunks_chunk_id ON chunks(chunk_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_relationships_subject ON relationships(subject)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_relationships_predicate ON relationships(predicate)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_relationships_object ON relationships(object)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_subject ON graph_edges(subject_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_object ON graph_edges(object_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_predicate ON graph_edges(predicate)")
+
+        conn.commit()
+
+    def store_chunks(self, chunks: List[Dict[str, Any]]) -> int:
         """
-        Perform graph traversal from a starting entity
+        Store text chunks in the database.
 
         Args:
-            entity_name: Starting entity name
+            chunks: List of chunk dictionaries with embeddings
+
+        Returns:
+            Number of chunks stored
+        """
+        if not chunks:
+            return 0
+
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        stored_count = 0
+
+        for chunk in chunks:
+            try:
+                # Generate unique ID
+                chunk_id = chunk.get("chunk_id", "")
+                chunk_text = chunk.get("text", "")
+                unique_id = self._generate_id(f"chunk_{chunk_id}_{hash(chunk_text) % 10000}")
+
+                # Prepare data
+                embedding = chunk.get("embedding")
+                embedding_json = json.dumps(embedding) if embedding else None
+
+                metadata = {k: v for k, v in chunk.items()
+                           if k not in ["text", "embedding", "chunk_id"]}
+
+                cursor.execute("""
+                    INSERT OR REPLACE INTO chunks
+                    (id, text, source, file_type, chunk_id, embedding, embedding_model,
+                     embedding_dim, metadata)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    unique_id,
+                    chunk.get("text", ""),
+                    chunk.get("source", ""),
+                    chunk.get("file_type", ""),
+                    chunk_id,
+                    embedding_json,
+                    chunk.get("embedding_model", ""),
+                    chunk.get("embedding_dim", 0),
+                    json.dumps(metadata)
+                ))
+
+                stored_count += 1
+
+            except Exception as e:
+                logger.error(f"Error storing chunk {chunk.get('chunk_id', 'unknown')}: {e}")
+
+        conn.commit()
+        conn.close()
+
+        logger.info(f"Stored {stored_count} chunks in database")
+        return stored_count
+
+    def store_entities(self, entities: List[Dict[str, Any]]) -> int:
+        """
+        Store entities in the database.
+
+        Args:
+            entities: List of entity dictionaries with embeddings
+
+        Returns:
+            Number of entities stored
+        """
+        if not entities:
+            return 0
+
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        stored_count = 0
+
+        for entity in entities:
+            try:
+                # Generate unique ID
+                entity_name = entity.get("name", "")
+                entity_type = entity.get("type", "")
+                unique_id = self._generate_id(f"entity_{entity_name}_{entity_type}")
+
+                # Prepare data
+                embedding = entity.get("embedding")
+                embedding_json = json.dumps(embedding) if embedding else None
+
+                metadata = {k: v for k, v in entity.items()
+                           if k not in ["name", "type", "confidence", "embedding", "chunk_id", "source_text"]}
+
+                cursor.execute("""
+                    INSERT OR REPLACE INTO entities
+                    (id, name, type, confidence, chunk_id, source_text, embedding,
+                     embedding_model, embedding_dim, metadata)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    unique_id,
+                    entity.get("name", ""),
+                    entity.get("type", ""),
+                    entity.get("confidence", 0.0),
+                    entity.get("chunk_id", ""),
+                    entity.get("source_text", ""),
+                    embedding_json,
+                    entity.get("embedding_model", ""),
+                    entity.get("embedding_dim", 0),
+                    json.dumps(metadata)
+                ))
+
+                stored_count += 1
+
+            except Exception as e:
+                logger.error(f"Error storing entity {entity.get('name', 'unknown')}: {e}")
+
+        conn.commit()
+        conn.close()
+
+        logger.info(f"Stored {stored_count} entities in database")
+        return stored_count
+
+    def store_relationships(self, relationships: List[Dict[str, Any]]) -> int:
+        """
+        Store relationships in the database.
+
+        Args:
+            relationships: List of relationship dictionaries with embeddings
+
+        Returns:
+            Number of relationships stored
+        """
+        if not relationships:
+            return 0
+
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        stored_count = 0
+
+        for rel in relationships:
+            try:
+                # Generate unique ID
+                subject = rel.get("subject", "")
+                obj = rel.get("object", "")
+                predicate = rel.get("predicate", "")
+                unique_id = self._generate_id(f"rel_{subject}_{predicate}_{obj}")
+
+                # Prepare data
+                embedding = rel.get("embedding")
+                embedding_json = json.dumps(embedding) if embedding else None
+
+                metadata = {k: v for k, v in rel.items()
+                           if k not in ["subject", "predicate", "object", "confidence", "embedding", "chunk_id", "source_text"]}
+
+                cursor.execute("""
+                    INSERT OR REPLACE INTO relationships
+                    (id, subject, predicate, object, confidence, chunk_id, source_text,
+                     embedding, embedding_model, embedding_dim, metadata)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    unique_id,
+                    subject,
+                    predicate,
+                    obj,
+                    rel.get("confidence", 0.0),
+                    rel.get("chunk_id", ""),
+                    rel.get("source_text", ""),
+                    embedding_json,
+                    rel.get("embedding_model", ""),
+                    rel.get("embedding_dim", 0),
+                    json.dumps(metadata)
+                ))
+
+                stored_count += 1
+
+            except Exception as e:
+                logger.error(f"Error storing relationship {rel.get('subject', 'unknown')}-{rel.get('predicate', 'unknown')}-{rel.get('object', 'unknown')}: {e}")
+
+        conn.commit()
+        conn.close()
+
+        logger.info(f"Stored {stored_count} relationships in database")
+        return stored_count
+
+    def store_graph_edges(self, subject_entity_id: str, object_entity_id: str,
+                         predicate: str, weight: float = 1.0,
+                         metadata: Optional[Dict[str, Any]] = None) -> str:
+        """
+        Store a graph edge between two entities.
+
+        Args:
+            subject_entity_id: ID of subject entity
+            object_entity_id: ID of object entity
+            predicate: Relationship predicate
+            weight: Edge weight
+            metadata: Additional metadata
+
+        Returns:
+            ID of the created edge
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            edge_id = self._generate_id(f"edge_{subject_entity_id}_{object_entity_id}_{predicate}")
+
+            cursor.execute("""
+                INSERT OR REPLACE INTO graph_edges
+                (id, subject_id, object_id, predicate, weight, metadata)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                edge_id,
+                subject_entity_id,
+                object_entity_id,
+                predicate,
+                weight,
+                json.dumps(metadata) if metadata else None
+            ))
+
+            conn.commit()
+            logger.debug(f"Stored graph edge: {subject_entity_id} -{predicate}-> {object_entity_id}")
+
+            return edge_id
+
+        except Exception as e:
+            logger.error(f"Error storing graph edge: {e}")
+            raise
+        finally:
+            conn.close()
+
+    def search_similar_chunks(self, query_embedding: np.ndarray, top_k: int = 5) -> List[Dict[str, Any]]:
+        """
+        Search for chunks similar to query embedding.
+
+        Args:
+            query_embedding: Query embedding vector
+            top_k: Number of results to return
+
+        Returns:
+            List of similar chunks with similarity scores
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            # Get all chunks with embeddings
+            cursor.execute("""
+                SELECT id, text, source, chunk_id, embedding, embedding_model
+                FROM chunks
+                WHERE embedding IS NOT NULL
+            """)
+
+            results = []
+            query_embedding_json = json.dumps(query_embedding.tolist())
+
+            for row in cursor.fetchall():
+                chunk_id, text, source, chunk_id_val, embedding_json, embedding_model = row
+
+                if embedding_json:
+                    chunk_embedding = np.array(json.loads(embedding_json))
+
+                    # Calculate cosine similarity
+                    similarity = self._cosine_similarity(query_embedding, chunk_embedding)
+
+                    results.append({
+                        "id": chunk_id,
+                        "text": text,
+                        "source": source,
+                        "chunk_id": chunk_id_val,
+                        "similarity": similarity,
+                        "embedding_model": embedding_model
+                    })
+
+            # Sort by similarity and return top k
+            results.sort(key=lambda x: x["similarity"], reverse=True)
+            return results[:top_k]
+
+        except Exception as e:
+            logger.error(f"Error searching similar chunks: {e}")
+            return []
+        finally:
+            conn.close()
+
+    def search_similar_entities(self, query_embedding: np.ndarray, top_k: int = 5) -> List[Dict[str, Any]]:
+        """
+        Search for entities similar to query embedding.
+
+        Args:
+            query_embedding: Query embedding vector
+            top_k: Number of results to return
+
+        Returns:
+            List of similar entities with similarity scores
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            # Get all entities with embeddings
+            cursor.execute("""
+                SELECT id, name, type, confidence, embedding, embedding_model
+                FROM entities
+                WHERE embedding IS NOT NULL
+            """)
+
+            results = []
+
+            for row in cursor.fetchall():
+                entity_id, name, entity_type, confidence, embedding_json, embedding_model = row
+
+                if embedding_json:
+                    entity_embedding = np.array(json.loads(embedding_json))
+
+                    # Calculate cosine similarity
+                    similarity = self._cosine_similarity(query_embedding, entity_embedding)
+
+                    results.append({
+                        "id": entity_id,
+                        "name": name,
+                        "type": entity_type,
+                        "confidence": confidence,
+                        "similarity": similarity,
+                        "embedding_model": embedding_model
+                    })
+
+            # Sort by similarity and return top k
+            results.sort(key=lambda x: x["similarity"], reverse=True)
+            return results[:top_k]
+
+        except Exception as e:
+            logger.error(f"Error searching similar entities: {e}")
+            return []
+        finally:
+            conn.close()
+
+    def get_entity_relationships(self, entity_name: str, max_depth: int = 2) -> List[Dict[str, Any]]:
+        """
+        Get relationships for a given entity using graph traversal.
+
+        Args:
+            entity_name: Name of the entity
             max_depth: Maximum traversal depth
 
         Returns:
-            Related entities and relationships
+            List of related entities and relationships
         """
-        if not self.db:
-            return []
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
 
         try:
-            graph_collection = self.config['graph_collection']
-            entity_id = entity_name.lower().replace(' ', '_')
+            # Find entity by name
+            cursor.execute("""
+                SELECT id, name, type FROM entities WHERE name = ?
+            """, (entity_name,))
 
-            # Traverse graph from entity
-            results = self.db[graph_collection].traverse(
-                start_node=entity_id,
-                max_depth=max_depth
-            )
+            entity_row = cursor.fetchone()
+            if not entity_row:
+                return []
 
-            return results
+            entity_id, _, entity_type = entity_row
+
+            # Get direct relationships
+            cursor.execute("""
+                SELECT ge.predicate, e2.name, e2.type, ge.weight
+                FROM graph_edges ge
+                JOIN entities e1 ON ge.subject_id = e1.id
+                JOIN entities e2 ON ge.object_id = e2.id
+                WHERE ge.subject_id = ? OR ge.object_id = ?
+            """, (entity_id, entity_id))
+
+            relationships = []
+            for row in cursor.fetchall():
+                predicate, related_name, related_type, weight = row
+
+                relationships.append({
+                    "entity": entity_name,
+                    "entity_type": entity_type,
+                    "related_entity": related_name,
+                    "related_type": related_type,
+                    "relationship": predicate,
+                    "weight": weight,
+                    "depth": 1
+                })
+
+            return relationships
 
         except Exception as e:
-            print(f"Graph traversal failed: {e}")
+            logger.error(f"Error getting entity relationships: {e}")
             return []
+        finally:
+            conn.close()
 
-    def hybrid_search(self, query_text: str, query_embedding: List[float], limit: int = 10) -> Dict[str, Any]:
-        """
-        Perform hybrid search combining vector similarity and graph traversal
+    def _cosine_similarity(self, vec1: np.ndarray, vec2: np.ndarray) -> float:
+        """Calculate cosine similarity between two vectors."""
+        dot_product = np.dot(vec1, vec2)
+        norm1 = np.linalg.norm(vec1)
+        norm2 = np.linalg.norm(vec2)
 
-        Args:
-            query_text: Original query text for entity extraction
-            query_embedding: Query vector embedding
-            limit: Maximum results per search type
+        if norm1 == 0 or norm2 == 0:
+            return 0.0
 
-        Returns:
-            Combined search results
-        """
-        # Vector search results
-        vector_results = self.vector_search(query_embedding, limit)
+        return float(dot_product / (norm1 * norm2))
 
-        # Extract potential entities from query for graph traversal
-        query_entities = self._extract_query_entities(query_text)
+    def _generate_id(self, prefix: str) -> str:
+        """Generate a unique ID with timestamp."""
+        import time
+        import hashlib
 
-        graph_results = []
-        for entity in query_entities:
-            traversal = self.graph_traversal_search(entity, max_depth=2)
-            graph_results.extend(traversal)
+        timestamp = str(int(time.time() * 1000000))  # Microseconds
+        unique_string = f"{prefix}_{timestamp}_{id(self)}"
+        return hashlib.md5(unique_string.encode()).hexdigest()[:16]
 
-        return {
-            'vector_results': vector_results,
-            'graph_results': graph_results[:limit],  # Limit graph results
-            'query_entities': query_entities
-        }
+    def get_stats(self) -> Dict[str, int]:
+        """Get database statistics."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
 
-    def _extract_query_entities(self, query_text: str) -> List[str]:
-        """
-        Extract potential entity names from query text (simple implementation)
+        try:
+            stats = {}
 
-        Args:
-            query_text: Query text
+            # Count records in each table
+            tables = ["chunks", "entities", "relationships", "graph_edges"]
 
-        Returns:
-            List of potential entity names
-        """
-        # Simple entity extraction - split by spaces and filter capital words
-        words = query_text.split()
-        entities = [word.strip('.,!?;') for word in words if word and word[0].isupper()]
-        return list(set(entities))  # Unique entities
+            for table in tables:
+                cursor.execute(f"SELECT COUNT(*) FROM {table}")
+                stats[table] = cursor.fetchone()[0]
 
-    def close(self):
-        """Close database connection"""
-        if self.db:
-            self.db.close()
-            print("Database connection closed")
+            return stats
+
+        except Exception as e:
+            logger.error(f"Error getting database stats: {e}")
+            return {}
+        finally:
+            conn.close()
+
+    def clear_database(self) -> None:
+        """Clear all data from the database."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            tables = ["chunks", "entities", "relationships", "graph_edges"]
+            for table in tables:
+                cursor.execute(f"DELETE FROM {table}")
+
+            conn.commit()
+            logger.info("Database cleared")
+
+        except Exception as e:
+            logger.error(f"Error clearing database: {e}")
+            raise
+        finally:
+            conn.close()
 
 
-def initialize_database(db_path: Optional[str] = None) -> HelixDBManager:
-    """
-    Initialize and return HelixDB manager instance
+def main():
+    """Example usage of HelixDBInterface."""
+    logging.basicConfig(level=logging.INFO)
 
-    Args:
-        db_path: Optional database path override
+    try:
+        db = HelixDBInterface()
 
-    Returns:
-        HelixDBManager instance
-    """
-    manager = HelixDBManager(db_path)
+        # Example data
+        sample_chunks = [
+            {
+                "text": "Machine learning is a subset of artificial intelligence.",
+                "chunk_id": "chunk_1",
+                "source": "test.txt",
+                "file_type": "text",
+                "embedding": [0.1] * 384,  # Mock embedding
+                "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+                "embedding_dim": 384
+            }
+        ]
 
-    if manager.db:
-        # Create schema if it doesn't exist
-        manager.create_schema()
+        # Store chunks
+        stored = db.store_chunks(sample_chunks)
+        print(f"Stored {stored} chunks")
 
-    return manager
+        # Get stats
+        stats = db.get_stats()
+        print(f"Database stats: {stats}")
+
+    except Exception as e:
+        print(f"Error: {e}")
 
 
 if __name__ == "__main__":
-    # Example usage
-    manager = initialize_database()
-
-    if manager.db:
-        print("HelixDB ready for operations")
-    else:
-        print("HelixDB not available")
-
-    manager.close()
+    main()

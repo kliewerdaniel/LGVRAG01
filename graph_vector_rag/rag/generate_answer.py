@@ -1,329 +1,404 @@
 """
-Answer Generation Module
+Answer generation module using local LLMs.
 
-Uses retrieved context to generate answers with local LLM inference.
-Supports multiple local LLM backends (Ollama, llama.cpp, transformers).
+This module handles generating contextual answers to queries using
+retrieved information and local language models via Ollama.
 """
 
-from typing import List, Dict, Any, Optional, Tuple
-import yaml
-from pathlib import Path
-import subprocess
+import os
 import json
+import logging
+import asyncio
+import aiohttp
 import sys
+from typing import List, Dict, Any, Optional
+from dataclasses import dataclass
+
+# Add parent directory to path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from config import get_config
+
+logger = logging.getLogger(__name__)
 
 
-def load_config() -> Dict[str, Any]:
+@dataclass
+class GeneratedAnswer:
+    """Represents a generated answer with metadata."""
+    query: str
+    answer: str
+    context_chunks: List[Dict[str, Any]]
+    entities: List[Dict[str, Any]]
+    relationships: List[Dict[str, Any]]
+    model_used: str
+    tokens_used: Optional[int] = None
+    generation_time: Optional[float] = None
+    confidence_score: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert answer to dictionary."""
+        return {
+            "query": self.query,
+            "answer": self.answer,
+            "context_chunks": self.context_chunks,
+            "entities": self.entities,
+            "relationships": self.relationships,
+            "model_used": self.model_used,
+            "tokens_used": self.tokens_used,
+            "generation_time": self.generation_time,
+            "confidence_score": self.confidence_score
+        }
+
+
+class AnswerGenerator:
     """
-    Load configuration from config.yaml
+    Generate contextual answers using local LLMs and retrieved information.
 
-    Returns:
-        Dict containing configuration parameters
+    This class handles the process of taking retrieved context and generating
+    coherent, accurate answers using local language models via Ollama.
     """
-    config_path = Path(__file__).parent.parent / "config.yaml"
-    with open(config_path, 'r') as f:
-        return yaml.safe_load(f)
 
+    def __init__(self, config_path: Optional[str] = None):
+        """
+        Initialize the answer generator.
 
-def generate_answer_ollama(query: str, context: str, model_name: str = None) -> Tuple[str, Dict[str, Any]]:
-    """
-    Generate answer using Ollama local LLM
+        Args:
+            config_path: Path to configuration file
+        """
+        self.config = get_config(config_path)
+        self.base_url = self.config.llm.base_url.rstrip('/')
+        self.model_name = self.config.llm.model_name
+        self.temperature = self.config.llm.temperature
+        self.max_tokens = self.config.llm.max_tokens
+        self.timeout = self.config.llm.timeout
 
-    Args:
-        query: Original user query
-        context: Retrieved context string
-        model_name: Ollama model name (optional, uses config default)
+    async def generate_answer(self,
+                            query: str,
+                            context_chunks: List[Dict[str, Any]],
+                            entities: Optional[List[Dict[str, Any]]] = None,
+                            relationships: Optional[List[Dict[str, Any]]] = None) -> GeneratedAnswer:
+        """
+        Generate an answer for a query using retrieved context.
 
-    Returns:
-        Tuple of (answer, metadata)
-    """
-    config = load_config()
-    if not model_name:
-        model_name = config['llm_model']
+        Args:
+            query: The user's query
+            context_chunks: Retrieved context chunks
+            entities: Optional entity information
+            relationships: Optional relationship information
 
-    # RAG prompt for answer generation
-    prompt = f"""You are a helpful AI assistant that answers questions based on the provided context. Use only the information from the context to answer the question. If the context doesn't contain enough information, say so clearly.
+        Returns:
+            GeneratedAnswer object with the answer and metadata
+        """
+        import time
+        start_time = time.time()
+
+        try:
+            # Prepare context
+            context = self._prepare_context(query, context_chunks, entities, relationships)
+
+            # Create prompt
+            prompt = self._create_prompt(query, context)
+
+            # Generate answer
+            answer_data = await self._call_ollama(prompt)
+
+            if not answer_data:
+                return GeneratedAnswer(
+                    query=query,
+                    answer="Sorry, I couldn't generate an answer at this time.",
+                    context_chunks=context_chunks,
+                    entities=entities or [],
+                    relationships=relationships or [],
+                    model_used=self.model_name
+                )
+
+            # Extract answer
+            answer_text = self._extract_answer(answer_data)
+
+            # Calculate generation time
+            generation_time = time.time() - start_time
+
+            # Create result
+            result = GeneratedAnswer(
+                query=query,
+                answer=answer_text,
+                context_chunks=context_chunks,
+                entities=entities or [],
+                relationships=relationships or [],
+                model_used=self.model_name,
+                generation_time=generation_time,
+                tokens_used=answer_data.get("tokens_used")
+            )
+
+            logger.info(f"Generated answer in {generation_time:.2f}s using {self.model_name}")
+            return result
+
+        except Exception as e:
+            logger.error(f"Error generating answer: {e}")
+            generation_time = time.time() - start_time
+
+            return GeneratedAnswer(
+                query=query,
+                answer=f"I encountered an error while generating the answer: {str(e)}",
+                context_chunks=context_chunks,
+                entities=entities or [],
+                relationships=relationships or [],
+                model_used=self.model_name,
+                generation_time=generation_time
+            )
+
+    def _prepare_context(self, query: str, chunks: List[Dict[str, Any]],
+                        entities: Optional[List[Dict[str, Any]]] = None,
+                        relationships: Optional[List[Dict[str, Any]]] = None) -> str:
+        """Prepare context from retrieved information."""
+
+        context_parts = []
+
+        # Add text chunks as primary context
+        if chunks:
+            context_parts.append("Relevant Information:")
+            for i, chunk in enumerate(chunks[:5]):  # Limit to top 5 chunks
+                text = chunk.get("text", "")
+                source = chunk.get("source", "Unknown")
+                score = chunk.get("hybrid_score", 0)
+
+                context_parts.append(f"[{i+1}] From {source} (relevance: {score:.3f}):")
+                context_parts.append(text)
+                context_parts.append("")
+
+        # Add entity information
+        if entities:
+            context_parts.append("Key Entities:")
+            for entity in entities[:10]:  # Limit to top 10 entities
+                name = entity.get("name", "")
+                entity_type = entity.get("type", "")
+                confidence = entity.get("confidence", 0)
+
+                context_parts.append(f"- {name} ({entity_type}, confidence: {confidence:.2f})")
+            context_parts.append("")
+
+        # Add relationship information
+        if relationships:
+            context_parts.append("Key Relationships:")
+            for rel in relationships[:10]:  # Limit to top 10 relationships
+                subject = rel.get("subject", "")
+                predicate = rel.get("predicate", "")
+                obj = rel.get("object", "")
+                confidence = rel.get("confidence", 0)
+
+                context_parts.append(f"- {subject} {predicate} {obj} (confidence: {confidence:.2f})")
+            context_parts.append("")
+
+        return "\n".join(context_parts)
+
+    def _create_prompt(self, query: str, context: str) -> str:
+        """Create a prompt for answer generation."""
+
+        prompt = f"""You are a helpful AI assistant. Use the provided context to answer the user's question accurately and comprehensively.
 
 Context:
 {context}
 
 Question: {query}
 
+Instructions:
+- Answer based only on the provided context
+- Be specific and cite sources when possible
+- If the context doesn't contain enough information, say so clearly
+- Structure your answer clearly and logically
+- Keep the answer concise but comprehensive
+
 Answer:"""
 
-    try:
-        # Call Ollama CLI
-        result = subprocess.run(
-            ['ollama', 'run', model_name],
-            input=prompt,
-            text=True,
-            capture_output=True,
-            timeout=120  # 2 minute timeout for generation
+        return prompt
+
+    async def _call_ollama(self, prompt: str) -> Optional[Dict[str, Any]]:
+        """Call Ollama API for answer generation."""
+        url = f"{self.base_url}/api/generate"
+
+        payload = {
+            "model": self.model_name,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": self.temperature,
+                "num_predict": self.max_tokens,
+                "top_p": 0.9,
+                "frequency_penalty": 0.1,
+                "presence_penalty": 0.1
+            }
+        }
+
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
+                async with session.post(url, json=payload) as response:
+                    if response.status == 200:
+                        result = await response.json()
+                        return {
+                            "response": result.get("response", ""),
+                            "tokens_used": result.get("tokens_used", 0),
+                            "model": result.get("model", self.model_name)
+                        }
+                    else:
+                        logger.error(f"Ollama API error: {response.status} - {await response.text()}")
+                        return None
+
+        except asyncio.TimeoutError:
+            logger.error(f"Timeout calling Ollama API for model {self.model_name}")
+            return None
+        except Exception as e:
+            logger.error(f"Error calling Ollama API: {e}")
+            return None
+
+    def _extract_answer(self, answer_data: Dict[str, Any]) -> str:
+        """Extract and clean the generated answer."""
+        if not answer_data or "response" not in answer_data:
+            return "No answer generated."
+
+        answer = answer_data["response"].strip()
+
+        # Clean up common issues
+        if answer.startswith("Answer:"):
+            answer = answer[7:].strip()
+
+        if answer.startswith("Based on the context"):
+            # Remove redundant phrases
+            lines = answer.split('\n')
+            if len(lines) > 1:
+                answer = '\n'.join(lines[1:])
+
+        return answer.strip()
+
+    def generate_answer_sync(self,
+                           query: str,
+                           context_chunks: List[Dict[str, Any]],
+                           entities: Optional[List[Dict[str, Any]]] = None,
+                           relationships: Optional[List[Dict[str, Any]]] = None) -> GeneratedAnswer:
+        """Synchronous version of answer generation."""
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        return loop.run_until_complete(
+            self.generate_answer(query, context_chunks, entities, relationships)
         )
 
-        if result.returncode != 0:
-            error_msg = f"Ollama error: {result.stderr}"
-            return f"I apologize, but I encountered an error: {error_msg}", {"error": error_msg}
+    def generate_multiple_answers(self,
+                                query: str,
+                                context_chunks: List[Dict[str, Any]],
+                                num_answers: int = 3) -> List[GeneratedAnswer]:
+        """
+        Generate multiple diverse answers for the same query.
 
-        answer = result.stdout.strip()
+        Args:
+            query: The user's query
+            context_chunks: Retrieved context chunks
+            num_answers: Number of different answers to generate
 
-        # Clean up the answer (Ollama might add extra text)
-        answer = clean_ollama_response(answer)
+        Returns:
+            List of GeneratedAnswer objects
+        """
+        answers = []
 
-        metadata = {
-            "model": model_name,
-            "backend": "ollama",
-            "query_length": len(query),
-            "context_length": len(context),
-            "success": True
-        }
+        # Vary temperature for diversity
+        temperatures = [0.1, 0.3, 0.5, 0.7][:num_answers]
 
-        return answer, metadata
+        for temp in temperatures:
+            # Create a modified config for this generation
+            original_temp = self.temperature
+            self.temperature = temp
 
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        error_msg = f"Ollama not available: {e}"
-        return f"I apologize, but I encountered an error: {error_msg}", {"error": error_msg, "backend": "ollama"}
+            try:
+                answer = self.generate_answer_sync(query, context_chunks)
+                answers.append(answer)
+            except Exception as e:
+                logger.error(f"Error generating answer with temperature {temp}: {e}")
+            finally:
+                # Restore original temperature
+                self.temperature = original_temp
 
+        return answers
 
-def clean_ollama_response(response: str) -> str:
-    """
-    Clean Ollama response by removing prompts and extra content
+    def evaluate_answer_quality(self, answer: GeneratedAnswer) -> Dict[str, float]:
+        """
+        Evaluate the quality of a generated answer.
 
-    Args:
-        response: Raw Ollama response
+        Args:
+            answer: GeneratedAnswer to evaluate
 
-    Returns:
-        Cleaned answer text
-    """
-    # Remove the original prompt if it got included
-    if "Question:" in response:
-        parts = response.split("Question:")
-        if len(parts) > 1:
-            response = parts[1]
-            if "Answer:" in response:
-                response = response.split("Answer:")[1]
+        Returns:
+            Dictionary with quality metrics
+        """
+        metrics = {}
 
-    # Remove any trailing prompts
-    response = response.strip()
+        # Length metric (answers should be substantial but not too long)
+        answer_length = len(answer.answer.split())
+        metrics["length_score"] = min(1.0, answer_length / 100.0)  # Optimal around 100 words
 
-    # Remove assistant markers or other artifacts
-    lines = response.split('\n')
-    clean_lines = []
-
-    for line in lines:
-        line = line.strip()
-        # Skip common artifacts
-        if not any(artifact in line.lower() for artifact in [
-            'as an ai', 'i am a helpful', 'based on the context',
-            'according to the', 'question:', 'answer:'
-        ]):
-            clean_lines.append(line)
-
-    return '\n'.join(clean_lines).strip()
-
-
-def generate_answer_transformers(query: str, context: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """
-    Generate answer using HuggingFace Transformers (alternative to Ollama)
-
-    Args:
-        query: User query
-        context: Context string
-
-    Returns:
-        Tuple of (answer, metadata)
-    """
-    try:
-        from transformers import pipeline, AutoTokenizer, AutoModelForCausalLM
-    except ImportError:
-        return "Transformers library not available", {"error": "Transformers not installed"}
-
-    # Note: This is a placeholder - would need model loading and proper pipeline setup
-    # In practice, this would load a local model and generate text
-
-    return "Transformers backend not fully implemented yet", {"backend": "transformers", "status": "placeholder"}
-
-
-def generate_rag_answer(query: str, context: str, backend: str = "auto") -> Dict[str, Any]:
-    """
-    Generate RAG answer using specified backend
-
-    Args:
-        query: User query
-        context: Retrieved context
-        backend: LLM backend ("ollama", "transformers", "auto")
-
-    Returns:
-        Response dictionary with answer and metadata
-    """
-    if not context or context.strip() == "":
-        return {
-            "answer": "I don't have sufficient context to answer this question. Please try rephrasing or provide more information.",
-            "query": query,
-            "context": context,
-            "metadata": {"error": "Empty context"}
-        }
-
-    if backend == "auto":
-        # Try Ollama first, fall back to other methods
-        answer, metadata = generate_answer_ollama(query, context)
-        if "error" not in metadata:
-            chosen_backend = "ollama"
+        # Context utilization (how much context was used)
+        if answer.context_chunks:
+            # Simple heuristic: longer answers tend to use more context
+            context_usage = min(1.0, len(answer.answer) / 1000.0)
+            metrics["context_usage"] = context_usage
         else:
-            # Try fallback method
-            print("Ollama failed, trying fallback...")
-            answer, metadata = "Fallback method not implemented", {"error": "No LLM backend available"}
-            chosen_backend = "none"
-    elif backend == "ollama":
-        answer, metadata = generate_answer_ollama(query, context)
-        chosen_backend = "ollama"
-    elif backend == "transformers":
-        answer, metadata = generate_answer_transformers(query, context)
-        chosen_backend = "transformers"
-    else:
-        return {
-            "error": f"Unknown backend: {backend}",
-            "query": query,
-            "context": context
-        }
+            metrics["context_usage"] = 0.0
 
-    response = {
-        "answer": answer,
-        "query": query,
-        "context": context,
-        "backend": chosen_backend,
-        "metadata": metadata
-    }
+        # Entity utilization
+        if answer.entities:
+            entity_mentions = len(answer.entities)
+            metrics["entity_utilization"] = min(1.0, entity_mentions / 5.0)  # Optimal around 5 entities
+        else:
+            metrics["entity_utilization"] = 0.0
 
-    return response
+        # Overall confidence (combine metrics)
+        weights = {"length_score": 0.3, "context_usage": 0.4, "entity_utilization": 0.3}
+        overall_score = sum(metrics[key] * weights[key] for key in weights)
+
+        metrics["overall_quality"] = overall_score
+
+        return metrics
 
 
-def format_answer_response(response: Dict[str, Any]) -> str:
-    """
-    Format the answer response for display
+def main():
+    """Example usage of the AnswerGenerator."""
+    logging.basicConfig(level=logging.INFO)
 
-    Args:
-        response: Response dictionary from generate_rag_answer
+    try:
+        generator = AnswerGenerator()
 
-    Returns:
-        Formatted answer string
-    """
-    answer = response.get('answer', 'No answer generated')
-    backend = response.get('backend', 'unknown')
-    metadata = response.get('metadata', {})
+        # Example context
+        context_chunks = [
+            {
+                "text": "Machine learning is a subset of artificial intelligence that enables computers to learn from data without being explicitly programmed.",
+                "source": "ML_overview.md",
+                "hybrid_score": 0.85
+            },
+            {
+                "text": "Neural networks are computational models inspired by biological neural networks, consisting of layers of interconnected nodes.",
+                "source": "neural_networks.md",
+                "hybrid_score": 0.72
+            }
+        ]
 
-    if "error" in response:
-        return f"Error: {response['error']}"
+        query = "What is machine learning and how does it relate to artificial intelligence?"
 
-    formatted = f"{answer}\n\n"
-    formatted += f"Generated using {backend}"
+        # Generate answer
+        answer = generator.generate_answer_sync(query, context_chunks)
 
-    if metadata.get('model'):
-        formatted += f" ({metadata['model']})"
+        print(f"Query: {query}")
+        print(f"Answer: {answer.answer}")
+        print(f"Generation time: {answer.generation_time:.2f}s")
+        print(f"Model used: {answer.model_used}")
 
-    return formatted
+        # Evaluate quality
+        quality = generator.evaluate_answer_quality(answer)
+        print(f"Answer quality: {quality}")
 
-
-def validate_context(context: str, query: str) -> Dict[str, Any]:
-    """
-    Validate context quality for the query
-
-    Args:
-        context: Retrieved context
-        query: Original query
-
-    Returns:
-        Validation results
-    """
-    if not context or len(context.strip()) < 50:
-        return {
-            "valid": False,
-            "reason": "Context too short or empty",
-            "confidence": 0.0
-        }
-
-    # Simple validation - check if query terms appear in context
-    query_terms = set(query.lower().split())
-    context_lower = context.lower()
-
-    term_matches = sum(1 for term in query_terms if term in context_lower)
-    match_ratio = term_matches / len(query_terms) if query_terms else 0
-
-    return {
-        "valid": match_ratio > 0.3,  # At least 30% term overlap
-        "term_matches": term_matches,
-        "total_terms": len(query_terms),
-        "match_ratio": match_ratio,
-        "confidence": min(1.0, match_ratio * 1.5)
-    }
-
-
-def rag_pipeline(query: str, retrieved_results: List[Dict[str, Any]],
-                backend: str = "auto", max_context_length: int = 4000) -> Dict[str, Any]:
-    """
-    Complete RAG pipeline: format context + generate answer
-
-    Args:
-        query: User query
-        retrieved_results: Results from hybrid retrieval
-        backend: LLM backend to use
-        max_context_length: Maximum context length in characters
-
-    Returns:
-        Complete RAG response
-    """
-    from rag.retrieve import format_context_for_llm
-
-    # Format retrieved results into context
-    context = format_context_for_llm(retrieved_results)
-
-    # Trim context if too long
-    if len(context) > max_context_length:
-        context = context[:max_context_length] + "..."
-        print(f"Context trimmed to {max_context_length} characters")
-
-    # Validate context
-    validation = validate_context(context, query)
-
-    # Generate answer
-    rag_response = generate_rag_answer(query, context, backend)
-
-    # Add validation info
-    rag_response["context_validation"] = validation
-    rag_response["context_truncated"] = len(context) < len(format_context_for_llm(retrieved_results))
-    rag_response["retrieved_results_count"] = len(retrieved_results)
-
-    return rag_response
+    except Exception as e:
+        print(f"Error: {e}")
 
 
 if __name__ == "__main__":
-    # Example usage
-    query = "What is machine learning?"
-
-    # Sample context (in practice this would come from retrieval)
-    sample_context = """
-[Context 1] (Score: 0.85, Source: ml_intro.pdf)
-Machine learning is a method of data analysis that automates analytical model building. It is a branch of artificial intelligence based on the idea that systems can learn from data, identify patterns and make decisions with minimal human intervention.
-
-[Context 2] (Score: 0.72, Source: ai_overview.txt)
-Artificial intelligence encompasses machine learning as one of its core components. ML algorithms improve automatically through experience and data use.
-    """.strip()
-
-    print("Testing RAG answer generation...")
-    print(f"Query: {query}")
-    print(f"Context preview: {sample_context[:200]}...")
-
-    response = generate_rag_answer(query, sample_context, backend="ollama")
-
-    if "error" not in response:
-        print("\nGenerated Answer:")
-        print(response['answer'])
-        print(f"\nBackend: {response['backend']}")
-        print(f"Model: {response.get('metadata', {}).get('model', 'unknown')}")
-    else:
-        print(f"Error: {response['error']}")
-
-        # Test with mock response for demo
-        print("\nMock response (since Ollama may not be available):")
-        mock_response = "Machine learning is a subset of artificial intelligence that enables computers to learn and make decisions from data without being explicitly programmed for every possible scenario. It uses algorithms to identify patterns in data and improve performance over time through training on examples."
-        print(mock_response)
+    main()

@@ -1,163 +1,323 @@
 """
-Data Ingestion Module
+Data ingestion pipeline for the Graph + Vector RAG system.
 
-Orchestrates the complete data ingestion pipeline:
-1. Parse documents
-2. Extract entities and relations
-3. Generate embeddings
-4. Store everything in HelixDB
+This module orchestrates the complete data ingestion process from document
+parsing through entity extraction, embedding generation, and storage in HelixDB.
 """
 
-from typing import List, Dict, Any
-import yaml
+import os
+import logging
+import asyncio
+from typing import List, Dict, Any, Optional
 from pathlib import Path
+
 import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Import local modules
-from ingestion.parse_docs import process_documents
-from ingestion.extract_relations import process_all_chunks
-from ingestion.embeddings import prepare_embedding_data
-from db.helix_interface import initialize_database
+from config import get_config
+from ingestion.parse_docs import DocumentParser
+from ingestion.extract_relations import EntityExtractor
+from ingestion.embeddings import EmbeddingGenerator
+from helix_interface import HelixDBInterface
+
+logger = logging.getLogger(__name__)
 
 
-def load_config() -> Dict[str, Any]:
+class DataIngester:
     """
-    Load configuration from config.yaml
+    Orchestrates the complete data ingestion pipeline.
 
-    Returns:
-        Dict containing configuration parameters
+    This class coordinates document parsing, entity extraction, embedding
+    generation, and storage in HelixDB for the complete RAG system setup.
     """
-    config_path = Path(__file__).parent.parent / "config.yaml"
-    with open(config_path, 'r') as f:
-        return yaml.safe_load(f)
 
+    def __init__(self, config_path: Optional[str] = None):
+        """
+        Initialize the data ingester.
 
-def full_ingestion_pipeline(test_mode: bool = False) -> bool:
-    """
-    Run the complete ingestion pipeline
+        Args:
+            config_path: Path to configuration file
+        """
+        self.config = get_config(config_path)
 
-    Args:
-        test_mode: If True, process only a few documents for testing
+        # Initialize components
+        self.doc_parser = DocumentParser(config_path)
+        self.entity_extractor = EntityExtractor(config_path)
+        self.embedding_generator = EmbeddingGenerator(config_path)
+        self.db_interface = HelixDBInterface(config_path)
 
-    Returns:
-        True if ingestion completed successfully, False otherwise
-    """
-    print("Starting full data ingestion pipeline...")
+    def ingest_directory(self, directory_path: Optional[str] = None) -> Dict[str, int]:
+        """
+        Ingest all documents from a directory.
 
-    try:
-        # Step 1: Process documents
-        print("\n=== Step 1: Document Processing ===")
-        chunks = process_documents()
+        Args:
+            directory_path: Path to directory (uses config default if None)
+
+        Returns:
+            Dictionary with ingestion statistics
+        """
+        if directory_path is None:
+            directory_path = self.config.documents.input_dir
+
+        if not os.path.exists(directory_path):
+            raise FileNotFoundError(f"Directory not found: {directory_path}")
+
+        logger.info(f"Starting ingestion from directory: {directory_path}")
+
+        # Parse documents
+        chunks = self.doc_parser.parse_directory(directory_path)
 
         if not chunks:
-            print("No documents found to process")
-            return False
+            logger.warning("No chunks found to ingest")
+            return {"chunks": 0, "entities": 0, "relationships": 0, "edges": 0}
 
-        if test_mode:
-            chunks = chunks[:10]  # Limit to 10 chunks for testing
-            print(f"Test mode: Processing only {len(chunks)} chunks")
+        logger.info(f"Parsed {len(chunks)} chunks from documents")
 
-        print(f"Processed {len(chunks)} text chunks")
+        # Extract entities and relationships
+        try:
+            entities = self.entity_extractor.extract_entities_sync(chunks)
+            relationships = self.entity_extractor.extract_relationships_sync(chunks)
 
-        # Step 2: Extract entities and relations
-        print("\n=== Step 2: Entity & Relation Extraction ===")
-        processed_chunks = process_all_chunks(chunks)
+            logger.info(f"Extracted {len(entities)} entities and {len(relationships)} relationships")
 
-        # Count entities and relations
-        total_entities = sum(len(chunk.get('entities', [])) for chunk in processed_chunks)
-        total_relations = sum(len(chunk.get('relations', [])) for chunk in processed_chunks)
+        except Exception as e:
+            logger.error(f"Error in entity/relationship extraction: {e}")
+            entities = []
+            relationships = []
 
-        print(f"Extracted {total_entities} entity mentions and {total_relations} relations")
+        # Generate embeddings
+        try:
+            chunks_with_embeddings = self.embedding_generator.generate_chunk_embeddings(chunks)
 
-        # Step 3: Generate embeddings
-        print("\n=== Step 3: Embedding Generation ===")
-        embedding_data = prepare_embedding_data(processed_chunks)
-        print("Embeddings generated for chunks and entities")
+            if entities:
+                entities_with_embeddings = self.embedding_generator.generate_entity_embeddings(entities)
+            else:
+                entities_with_embeddings = []
 
-        # Step 4: Store in HelixDB
-        print("\n=== Step 4: Database Storage ===")
-        db_manager = initialize_database()
+            if relationships:
+                relationships_with_embeddings = self.embedding_generator.generate_relationship_embeddings(relationships)
+            else:
+                relationships_with_embeddings = []
 
-        if not db_manager.db:
-            print("Failed to connect to HelixDB - data not stored")
-            return False
+            logger.info("Generated embeddings for all data")
 
-        # Store chunks with embeddings
-        print("Inserting text chunks...")
-        chunks_inserted, chunks_total = db_manager.batch_insert_chunks(embedding_data['chunks'])
-        print(f"Inserted {chunks_inserted}/{chunks_total} chunks")
+        except Exception as e:
+            logger.error(f"Error in embedding generation: {e}")
+            chunks_with_embeddings = chunks
+            entities_with_embeddings = entities
+            relationships_with_embeddings = relationships
 
-        # Store entities and relations
-        print("Inserting entities and relations...")
-        entities_inserted, relations_inserted, chunks_processed = db_manager.batch_insert_entities_relations(processed_chunks)
-        print(f"Inserted {entities_inserted} entities and {relations_inserted} relations from {chunks_processed} chunks")
+        # Store in database
+        try:
+            chunks_stored = self.db_interface.store_chunks(chunks_with_embeddings)
+            entities_stored = self.db_interface.store_entities(entities_with_embeddings)
+            relationships_stored = self.db_interface.store_relationships(relationships_with_embeddings)
 
-        # Close database connection
-        db_manager.close()
+            # Create graph edges from relationships
+            edges_created = 0
+            if entities_with_embeddings and relationships_with_embeddings:
+                edges_created = self._create_graph_edges(entities_with_embeddings, relationships_with_embeddings)
 
-        # Step 5: Final summary
-        print("\n=== Ingestion Complete ===")
-        print(f"Documents processed: {len(set(c['source_file'] for c in chunks))}")
-        print(f"Text chunks: {len(chunks)}")
-        print(f"Entities: {total_entities}")
-        print(f"Relations: {total_relations}")
-        print(f"Chunks in DB: {chunks_inserted}")
-        print(f"Entities in DB: {entities_inserted}")
-        print(f"Relations in DB: {relations_inserted}")
+            logger.info("Data stored in HelixDB successfully")
 
-        success = chunks_inserted > 0 and entities_inserted > 0
-        print(f"Ingestion result: {'SUCCESS' if success else 'PARTIAL SUCCESS'}")
-        return success
+        except Exception as e:
+            logger.error(f"Error storing data in database: {e}")
+            chunks_stored = 0
+            entities_stored = 0
+            relationships_stored = 0
+            edges_created = 0
 
-    except Exception as e:
-        print(f"Ingestion pipeline failed: {e}")
-        import traceback
-        traceback.print_exc()
-        return False
-
-
-def ingestion_status() -> Dict[str, Any]:
-    """
-    Check the status of ingested data
-
-    Returns:
-        Dictionary with ingestion statistics
-    """
-    try:
-        db_manager = initialize_database()
-
-        if not db_manager.db:
-            return {"error": "Cannot connect to database"}
-
-        # This would be implemented based on actual HelixDB inspection methods
-        # For now, return placeholder
-        status = {
-            "database_connected": True,
-            "collections": ["knowledge_graph", "embeddings"],  # Placeholder
-            "last_ingestion": "Unknown"  # Would need to implement metadata tracking
+        # Return statistics
+        stats = {
+            "chunks": chunks_stored,
+            "entities": entities_stored,
+            "relationships": relationships_stored,
+            "edges": edges_created
         }
 
-        db_manager.close()
-        return status
+        logger.info(f"Ingestion completed. Stats: {stats}")
+        return stats
+
+    def ingest_file(self, file_path: str) -> Dict[str, int]:
+        """
+        Ingest a single document file.
+
+        Args:
+            file_path: Path to the document file
+
+        Returns:
+            Dictionary with ingestion statistics
+        """
+        logger.info(f"Starting ingestion of file: {file_path}")
+
+        try:
+            # Parse document
+            chunks = self.doc_parser.parse_file(file_path)
+
+            if not chunks:
+                logger.warning(f"No chunks found in file: {file_path}")
+                return {"chunks": 0, "entities": 0, "relationships": 0, "edges": 0}
+
+            logger.info(f"Parsed {len(chunks)} chunks from {file_path}")
+
+            # Extract entities and relationships
+            entities = self.entity_extractor.extract_entities_sync(chunks)
+            relationships = self.entity_extractor.extract_relationships_sync(chunks)
+
+            logger.info(f"Extracted {len(entities)} entities and {len(relationships)} relationships")
+
+            # Generate embeddings
+            chunks_with_embeddings = self.embedding_generator.generate_chunk_embeddings(chunks)
+            entities_with_embeddings = self.embedding_generator.generate_entity_embeddings(entities)
+            relationships_with_embeddings = self.embedding_generator.generate_relationship_embeddings(relationships)
+
+            # Store in database
+            chunks_stored = self.db_interface.store_chunks(chunks_with_embeddings)
+            entities_stored = self.db_interface.store_entities(entities_with_embeddings)
+            relationships_stored = self.db_interface.store_relationships(relationships_with_embeddings)
+
+            # Create graph edges
+            edges_created = 0
+            if entities_with_embeddings and relationships_with_embeddings:
+                edges_created = self._create_graph_edges(entities_with_embeddings, relationships_with_embeddings)
+
+            # Return statistics
+            stats = {
+                "chunks": chunks_stored,
+                "entities": entities_stored,
+                "relationships": relationships_stored,
+                "edges": edges_created
+            }
+
+            logger.info(f"File ingestion completed. Stats: {stats}")
+            return stats
+
+        except Exception as e:
+            logger.error(f"Error ingesting file {file_path}: {e}")
+            return {"chunks": 0, "entities": 0, "relationships": 0, "edges": 0}
+
+    def _create_graph_edges(self, entities: List[Dict[str, Any]], relationships: List[Dict[str, Any]]) -> int:
+        """
+        Create graph edges from extracted relationships.
+
+        Args:
+            entities: List of entity dictionaries
+            relationships: List of relationship dictionaries
+
+        Returns:
+            Number of edges created
+        """
+        # Create entity name to ID mapping
+        entity_name_to_id = {}
+        for entity in entities:
+            entity_name = entity.get("name", "")
+            entity_id = entity.get("id")
+            if entity_name and entity_id:
+                entity_name_to_id[entity_name] = entity_id
+
+        edges_created = 0
+
+        # Create edges for each relationship
+        for relationship in relationships:
+            subject_name = relationship.get("subject", "")
+            object_name = relationship.get("object", "")
+            predicate = relationship.get("predicate", "")
+
+            if subject_name in entity_name_to_id and object_name in entity_name_to_id:
+                subject_id = entity_name_to_id[subject_name]
+                object_id = entity_name_to_id[object_name]
+
+                try:
+                    self.db_interface.store_graph_edges(
+                        subject_id,
+                        object_id,
+                        predicate,
+                        weight=relationship.get("confidence", 1.0),
+                        metadata={
+                            "chunk_id": relationship.get("chunk_id", ""),
+                            "source_text": relationship.get("source_text", "")
+                        }
+                    )
+                    edges_created += 1
+
+                except Exception as e:
+                    logger.error(f"Error creating graph edge for {subject_name}-{predicate}-{object_name}: {e}")
+
+        logger.info(f"Created {edges_created} graph edges from {len(relationships)} relationships")
+        return edges_created
+
+    def get_ingestion_stats(self) -> Dict[str, Any]:
+        """Get overall ingestion statistics."""
+        db_stats = self.db_interface.get_stats()
+
+        return {
+            "database_stats": db_stats,
+            "embedding_dimension": self.embedding_generator.get_embedding_dimension(),
+            "embedding_model": self.config.embeddings.model_name,
+            "llm_model": self.config.llm.model_name
+        }
+
+    def clear_all_data(self) -> None:
+        """Clear all ingested data."""
+        logger.warning("Clearing all ingested data...")
+        self.db_interface.clear_database()
+        self.embedding_generator.clear_cache()
+        logger.info("All data cleared")
+
+
+def main():
+    """Example usage of the DataIngester."""
+    logging.basicConfig(level=logging.INFO)
+
+    try:
+        ingester = DataIngester()
+
+        # Create sample document for testing
+        os.makedirs("documents", exist_ok=True)
+
+        sample_content = """# Machine Learning Overview
+
+Machine learning is a subset of artificial intelligence (AI) that enables computers to learn and make decisions without being explicitly programmed.
+
+## Key Concepts
+
+Neural networks are computational models inspired by biological neural networks. They consist of layers of interconnected nodes that process and transform data.
+
+Deep learning is a subset of machine learning that uses deep neural networks with multiple layers to model complex patterns in data.
+
+## Applications
+
+Machine learning is used in various fields including:
+- Computer vision for image recognition
+- Natural language processing for text analysis
+- Recommendation systems for personalized content
+- Autonomous vehicles for self-driving cars
+
+## Companies
+
+OpenAI is a leading research organization in AI development. They created GPT models for natural language understanding.
+
+Google uses machine learning extensively in their search algorithms and various products like Google Photos and Google Translate.
+"""
+
+        sample_file = "documents/sample_ml.md"
+        with open(sample_file, 'w', encoding='utf-8') as f:
+            f.write(sample_content)
+
+        print("Created sample document for testing")
+
+        # Ingest the sample file
+        stats = ingester.ingest_file(sample_file)
+        print(f"Ingestion stats: {stats}")
+
+        # Get overall stats
+        overall_stats = ingester.get_ingestion_stats()
+        print(f"Overall system stats: {overall_stats}")
 
     except Exception as e:
-        return {"error": str(e)}
+        print(f"Error: {e}")
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description='Run data ingestion pipeline')
-    parser.add_argument('--test', action='store_true', help='Run in test mode with limited data')
-    parser.add_argument('--status', action='store_true', help='Check ingestion status')
-
-    args = parser.parse_args()
-
-    if args.status:
-        status = ingestion_status()
-        print("Ingestion Status:")
-        for key, value in status.items():
-            print(f"  {key}: {value}")
-    else:
-        success = full_ingestion_pipeline(test_mode=args.test)
-        exit(0 if success else 1)
+    main()

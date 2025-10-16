@@ -1,363 +1,363 @@
 """
-Retrieval Module
+Hybrid retrieval module combining vector similarity and graph traversal.
 
-Implements hybrid retrieval combining vector similarity search and graph traversal.
-Combines results for optimal context retrieval.
+This module implements sophisticated retrieval strategies that combine
+semantic similarity search with knowledge graph traversal for enhanced
+contextual understanding and retrieval accuracy.
 """
 
+import os
+import json
+import logging
+import sys
 from typing import List, Dict, Any, Optional, Tuple
-import yaml
-from pathlib import Path
+from collections import defaultdict
 import numpy as np
 
-# Import local modules
-from db.helix_interface import initialize_database
-from ingestion.embeddings import load_embedding_model, generate_text_embedding
+# Add parent directory to path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from config import get_config
+from db.helix_interface import HelixDBInterface
+from ingestion.embeddings import EmbeddingGenerator
+
+logger = logging.getLogger(__name__)
 
 
-def load_config() -> Dict[str, Any]:
+class HybridRetriever:
     """
-    Load configuration from config.yaml
+    Implements hybrid retrieval combining vector similarity and graph traversal.
 
-    Returns:
-        Dict containing configuration parameters
+    This class provides sophisticated retrieval strategies that leverage both
+    semantic similarity of text chunks and relationships in the knowledge graph
+    to provide more accurate and contextually relevant results.
     """
-    config_path = Path(__file__).parent.parent / "config.yaml"
-    with open(config_path, 'r') as f:
-        return yaml.safe_load(f)
 
+    def __init__(self, config_path: Optional[str] = None):
+        """
+        Initialize the hybrid retriever.
 
-def generate_query_embedding(query: str) -> Optional[List[float]]:
-    """
-    Generate embedding vector for query text
+        Args:
+            config_path: Path to configuration file
+        """
+        self.config = get_config(config_path)
+        self.db_interface = HelixDBInterface(config_path)
+        self.embedding_generator = EmbeddingGenerator(config_path)
 
-    Args:
-        query: Query string
+        # Retrieval parameters
+        self.vector_top_k = self.config.retrieval.vector_top_k
+        self.graph_depth = self.config.retrieval.graph_depth
+        self.hybrid_alpha = self.config.retrieval.hybrid_alpha
+        self.rerank_top_k = self.config.retrieval.rerank_top_k
 
-    Returns:
-        Query embedding vector or None if failed
-    """
-    config = load_config()
-    model = load_embedding_model(config['embedding_model'])
+    def retrieve(self, query: str, top_k: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Perform hybrid retrieval for a query.
 
-    if not model:
-        return None
+        Args:
+            query: Search query string
+            top_k: Number of results to return (uses config default if None)
 
-    embedding = generate_text_embedding(model, query)
-    return embedding.tolist()
+        Returns:
+            List of retrieved chunks with relevance scores
+        """
+        if top_k is None:
+            top_k = self.rerank_top_k
 
+        logger.info(f"Performing hybrid retrieval for query: {query}")
 
-def vector_retrieval(query_embedding: List[float], limit: int = 10) -> List[Dict[str, Any]]:
-    """
-    Perform vector similarity search
+        # Generate embedding for query
+        query_embedding = self.embedding_generator._generate_embeddings([query])
+        if len(query_embedding) == 0:
+            logger.error("Failed to generate query embedding")
+            return []
 
-    Args:
-        query_embedding: Query embedding vector
-        limit: Maximum number of results
+        query_embedding = query_embedding[0]
 
-    Returns:
-        List of relevant chunks with similarity scores
-    """
-    db_manager = initialize_database()
+        # Step 1: Vector similarity search
+        vector_results = self._vector_search(query_embedding, self.vector_top_k * 2)
 
-    if not db_manager.db:
-        print("Database not available for vector retrieval")
-        return []
+        # Step 2: Graph-based retrieval
+        graph_results = self._graph_search(query, self.vector_top_k * 2)
 
-    try:
-        results = db_manager.vector_search(query_embedding, limit)
-        db_manager.close()
-        return results
-    except Exception as e:
-        print(f"Vector retrieval failed: {e}")
-        db_manager.close()
-        return []
+        # Step 3: Combine and rerank results
+        combined_results = self._combine_results(query, query_embedding, vector_results, graph_results)
 
+        # Step 4: Rerank and return top results
+        final_results = self._rerank_results(combined_results, top_k)
 
-def graph_retrieval(query_text: str, limit: int = 10) -> List[Dict[str, Any]]:
-    """
-    Perform graph-based retrieval using entity traversal
+        logger.info(f"Retrieved {len(final_results)} results for query")
+        return final_results
 
-    Args:
-        query_text: Query text to extract entities from
-        limit: Maximum number of results
+    def retrieve_with_entities(self, query: str, top_k: Optional[int] = None) -> Dict[str, Any]:
+        """
+        Retrieve results with entity information.
 
-    Returns:
-        List of relevant entities and relations
-    """
-    db_manager = initialize_database()
+        Args:
+            query: Search query string
+            top_k: Number of results to return
 
-    if not db_manager.db:
-        print("Database not available for graph retrieval")
-        return []
+        Returns:
+            Dictionary containing chunks, entities, and relationships
+        """
+        # Get basic retrieval results
+        chunks = self.retrieve(query, top_k)
 
-    try:
-        # Extract entities from query
-        query_entities = extract_entities_from_query(query_text)
+        # Extract entities from query and results
+        query_entities = self._extract_query_entities(query)
 
-        all_graph_results = []
-        for entity in query_entities:
-            traversal_results = db_manager.graph_traversal_search(entity, max_depth=2)
-            if traversal_results:
-                all_graph_results.extend(traversal_results)
+        # Find related entities in results
+        result_entities = []
+        relationships = []
 
-        # Limit results
-        limited_results = all_graph_results[:limit] if all_graph_results else []
+        for chunk in chunks:
+            # Find entities mentioned in this chunk
+            chunk_entities = self._find_entities_in_chunk(chunk)
+            result_entities.extend(chunk_entities)
 
-        db_manager.close()
-        return limited_results
+            # Find relationships involving these entities
+            chunk_relationships = self._find_relationships_in_chunk(chunk)
+            relationships.extend(chunk_relationships)
 
-    except Exception as e:
-        print(f"Graph retrieval failed: {e}")
-        db_manager.close()
-        return []
-
-
-def extract_entities_from_query(query_text: str) -> List[str]:
-    """
-    Extract potential entity names from query text
-
-    Args:
-        query_text: Query string
-
-    Returns:
-        List of extracted entity names
-    """
-    # Simple extraction based on capitalized words
-    words = query_text.split()
-    entities = []
-
-    for word in words:
-        word = word.strip('.,!?;:()[]')
-        if word and word[0].isupper() and len(word) > 2:
-            entities.append(word)
-
-    # Remove duplicates while preserving order
-    unique_entities = []
-    seen = set()
-    for entity in entities:
-        if entity not in seen:
-            unique_entities.append(entity)
-            seen.add(entity)
-
-    return unique_entities
-
-
-def hybrid_retrieval(query_text: str, query_embedding: Optional[List[float]] = None,
-                    vector_weight: float = 0.6, graph_weight: float = 0.4,
-                    limit: int = 15) -> Dict[str, Any]:
-    """
-    Perform hybrid retrieval combining vector and graph search
-
-    Args:
-        query_text: Original query text
-        query_embedding: Pre-computed query embedding (optional)
-        vector_weight: Weight for vector results (0-1)
-        graph_weight: Weight for graph results (0-1)
-        limit: Total number of results to return
-
-    Returns:
-        Dictionary with combined results and metadata
-    """
-    if query_embedding is None:
-        query_embedding = generate_query_embedding(query_text)
-
-    if not query_embedding:
         return {
-            "error": "Could not generate query embedding",
-            "query": query_text,
-            "results": []
+            "query": query,
+            "query_entities": query_entities,
+            "chunks": chunks,
+            "entities": result_entities,
+            "relationships": relationships
         }
 
-    # Perform both retrieval types
-    vector_results = vector_retrieval(query_embedding, limit=int(limit * 1.5))  # Get more, will filter
-    graph_results = graph_retrieval(query_text, limit=int(limit * 1.5))
+    def _vector_search(self, query_embedding: np.ndarray, top_k: int) -> List[Dict[str, Any]]:
+        """Perform vector similarity search."""
+        try:
+            results = self.db_interface.search_similar_chunks(query_embedding, top_k)
 
-    # Combine and score results
-    combined_results = combine_hybrid_results(
-        vector_results, graph_results,
-        vector_weight, graph_weight,
-        query_text, query_embedding,
-        limit
-    )
+            # Add retrieval method metadata
+            for result in results:
+                result["retrieval_method"] = "vector_similarity"
+                result["retrieval_score"] = result.get("similarity", 0.0)
 
-    return {
-        "query": query_text,
-        "query_embedding_dimension": len(query_embedding),
-        "vector_results_count": len(vector_results),
-        "graph_results_count": len(graph_results),
-        "combined_results_count": len(combined_results),
-        "results": combined_results,
-        "vector_weight": vector_weight,
-        "graph_weight": graph_weight
-    }
+            return results
+
+        except Exception as e:
+            logger.error(f"Error in vector search: {e}")
+            return []
+
+    def _graph_search(self, query: str, top_k: int) -> List[Dict[str, Any]]:
+        """Perform graph-based search using entity relationships."""
+        try:
+            # Extract entities from query
+            query_entities = self._extract_query_entities(query)
+
+            if not query_entities:
+                return []
+
+            graph_results = []
+
+            # For each query entity, find related chunks through graph traversal
+            for entity in query_entities:
+                entity_name = entity.get("name", "")
+
+                # Get related entities through graph traversal
+                related_entities = self.db_interface.get_entity_relationships(
+                    entity_name,
+                    max_depth=self.graph_depth
+                )
+
+                # Find chunks that mention related entities
+                for related in related_entities:
+                    related_entity_name = related.get("related_entity", "")
+
+                    # Search for chunks containing this entity
+                    chunks = self._find_chunks_with_entity(related_entity_name, top_k=3)
+
+                    for chunk in chunks:
+                        chunk["retrieval_method"] = "graph_traversal"
+                        chunk["retrieval_score"] = related.get("weight", 1.0) * 0.5  # Scale down graph scores
+                        chunk["traversal_path"] = [
+                            entity_name,
+                            related.get("relationship", ""),
+                            related_entity_name
+                        ]
+                        graph_results.append(chunk)
+
+            # Deduplicate results based on chunk_id
+            seen_chunks = set()
+            unique_results = []
+
+            for result in graph_results:
+                chunk_id = result.get("chunk_id", "")
+                if chunk_id not in seen_chunks:
+                    seen_chunks.add(chunk_id)
+                    unique_results.append(result)
+
+            return unique_results[:top_k]
+
+        except Exception as e:
+            logger.error(f"Error in graph search: {e}")
+            return []
+
+    def _combine_results(self, query: str, query_embedding: np.ndarray,
+                        vector_results: List[Dict[str, Any]],
+                        graph_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Combine vector and graph search results."""
+
+        # Create a map of chunk_id to result for easy lookup
+        combined_map = {}
+
+        # Add vector results
+        for result in vector_results:
+            chunk_id = result.get("chunk_id", "")
+            if chunk_id:
+                combined_map[chunk_id] = {
+                    "chunk": result,
+                    "vector_score": result.get("retrieval_score", 0.0),
+                    "graph_score": 0.0,
+                    "methods": ["vector"]
+                }
+
+        # Add/merge graph results
+        for result in graph_results:
+            chunk_id = result.get("chunk_id", "")
+            if chunk_id:
+                if chunk_id in combined_map:
+                    # Merge with existing result
+                    existing = combined_map[chunk_id]
+                    existing["graph_score"] = result.get("retrieval_score", 0.0)
+                    existing["methods"].append("graph")
+                    if "traversal_path" in result:
+                        existing["traversal_path"] = result["traversal_path"]
+                else:
+                    # Add new result
+                    combined_map[chunk_id] = {
+                        "chunk": result,
+                        "vector_score": 0.0,
+                        "graph_score": result.get("retrieval_score", 0.0),
+                        "methods": ["graph"],
+                        "traversal_path": result.get("traversal_path", [])
+                    }
+
+        # Calculate hybrid scores
+        combined_results = []
+        for item in combined_map.values():
+            chunk = item["chunk"]
+            vector_score = item["vector_score"]
+            graph_score = item["graph_score"]
+
+            # Calculate hybrid score
+            hybrid_score = (self.hybrid_alpha * vector_score +
+                          (1 - self.hybrid_alpha) * graph_score)
+
+            chunk["hybrid_score"] = hybrid_score
+            chunk["retrieval_methods"] = item["methods"]
+            chunk["vector_score"] = vector_score
+            chunk["graph_score"] = graph_score
+
+            if "traversal_path" in item:
+                chunk["traversal_path"] = item["traversal_path"]
+
+            combined_results.append(chunk)
+
+        return combined_results
+
+    def _rerank_results(self, results: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
+        """Rerank results using hybrid scoring."""
+
+        # Sort by hybrid score (descending)
+        results.sort(key=lambda x: x.get("hybrid_score", 0.0), reverse=True)
+
+        # Add final ranking
+        for i, result in enumerate(results[:top_k]):
+            result["final_rank"] = i + 1
+
+        return results[:top_k]
+
+    def _extract_query_entities(self, query: str) -> List[Dict[str, Any]]:
+        """Extract entities from query text."""
+        # This is a simplified entity extraction for queries
+        # In a full implementation, you might use the same entity extractor
+
+        # For now, we'll do simple pattern matching for common entity types
+        entities = []
+
+        # Simple patterns for entity extraction
+        patterns = {
+            "ORGANIZATION": r'\b[A-Z][a-zA-Z0-9\s]*(Inc|Corp|LLC|Ltd|Company|Corp|Inc)\b',
+            "TECHNOLOGY": r'\b(Python|Java|JavaScript|C\+\+|AI|ML|Machine Learning|Deep Learning)\b',
+            "CONCEPT": r'\b(algorithm|model|network|system|framework|platform)\b'
+        }
+
+        for entity_type, pattern in patterns.items():
+            import re
+            matches = re.findall(pattern, query, re.IGNORECASE)
+            for match in matches:
+                entities.append({
+                    "name": match.strip(),
+                    "type": entity_type,
+                    "confidence": 0.8  # Default confidence for pattern matching
+                })
+
+        return entities
+
+    def _find_chunks_with_entity(self, entity_name: str, top_k: int = 5) -> List[Dict[str, Any]]:
+        """Find chunks that contain a specific entity."""
+        # This is a simplified implementation
+        # In practice, you might want to search the database for chunks containing the entity
+
+        # For now, return empty list - this would need to be implemented
+        # based on your specific entity storage strategy
+        return []
+
+    def _find_entities_in_chunk(self, chunk: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Find entities mentioned in a chunk."""
+        # Simplified implementation
+        return []
+
+    def _find_relationships_in_chunk(self, chunk: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Find relationships mentioned in a chunk."""
+        # Simplified implementation
+        return []
+
+    def get_retrieval_stats(self) -> Dict[str, Any]:
+        """Get retrieval performance statistics."""
+        return {
+            "vector_top_k": self.vector_top_k,
+            "graph_depth": self.graph_depth,
+            "hybrid_alpha": self.hybrid_alpha,
+            "rerank_top_k": self.rerank_top_k,
+            "embedding_dimension": self.embedding_generator.get_embedding_dimension()
+        }
 
 
-def combine_hybrid_results(vector_results: List[Dict[str, Any]],
-                          graph_results: List[Dict[str, Any]],
-                          vector_weight: float, graph_weight: float,
-                          query_text: str, query_embedding: List[float],
-                          limit: int) -> List[Dict[str, Any]]:
-    """
-    Combine and rank results from vector and graph retrieval
+def main():
+    """Example usage of the HybridRetriever."""
+    logging.basicConfig(level=logging.INFO)
 
-    Args:
-        vector_results: Results from vector search
-        graph_results: Results from graph traversal
-        vector_weight: Weight for vector scores
-        graph_weight: Weight for graph scores
-        query_text: Original query
-        query_embedding: Query embedding for relevance scoring
-        limit: Maximum results to return
+    try:
+        retriever = HybridRetriever()
 
-    Returns:
-        Combined and ranked results
-    """
-    # Process vector results
-    processed_vector = []
-    for result in vector_results:
-        score = result.get('score', 0.0)  # Assuming results have 'score' field
+        # Example query
+        query = "What is machine learning and how does it relate to artificial intelligence?"
 
-        processed_vector.append({
-            'type': 'vector',
-            'content': result.get('content', ''),
-            'source': result.get('source_file', 'unknown'),
-            'score': score,
-            'combined_score': score * vector_weight,
-            'metadata': result
-        })
+        # Perform retrieval
+        results = retriever.retrieve(query, top_k=5)
 
-    # Process graph results
-    processed_graph = []
-    query_entities = set(extract_entities_from_query(query_text).lower() for e in extract_entities_from_query(query_text))
+        print(f"Query: {query}")
+        print(f"Retrieved {len(results)} results:")
 
-    for result in graph_results:
-        # Calculate relevance score based on entity matches
-        graph_score = calculate_graph_relevance(result, query_entities)
+        for i, result in enumerate(results, 1):
+            print(f"\n{i}. [{result.get('retrieval_methods', ['unknown'])}]")
+            print(f"   Score: {result.get('hybrid_score', 0):.4f}")
+            print(f"   Text: {result.get('text', '')[:200]}...")
+            print(f"   Source: {result.get('source', 'unknown')}")
 
-        processed_graph.append({
-            'type': 'graph',
-            'content': result.get('description', ''),
-            'source': f"Graph: {result.get('relationship', 'unknown')}",
-            'score': graph_score,
-            'combined_score': graph_score * graph_weight,
-            'metadata': result
-        })
+        # Get retrieval with entities
+        detailed_results = retriever.retrieve_with_entities(query, top_k=3)
+        print(f"\nDetailed results include {len(detailed_results.get('entities', []))} entities")
 
-    # Combine all results
-    all_results = processed_vector + processed_graph
-
-    # Sort by combined score
-    all_results.sort(key=lambda x: x['combined_score'], reverse=True)
-
-    # Remove duplicates based on content similarity
-    deduplicated = deduplicate_results(all_results)
-
-    # Return top results
-    return deduplicated[:limit]
-
-
-def calculate_graph_relevance(graph_result: Dict[str, Any], query_entities: set) -> float:
-    """
-    Calculate relevance score for graph result
-
-    Args:
-        graph_result: Graph traversal result
-        query_entities: Set of entities from query
-
-    Returns:
-        Relevance score (0-1)
-    """
-    # Simple scoring based on entity matches
-    result_text = str(graph_result).lower()
-    match_count = sum(1 for entity in query_entities if entity in result_text)
-
-    if match_count == 0:
-        return 0.1  # Small base score
-    elif match_count == 1:
-        return 0.6
-    else:
-        return min(1.0, 0.6 + (match_count - 1) * 0.2)
-
-
-def deduplicate_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Remove duplicate or very similar results
-
-    Args:
-        results: List of result dicts
-
-    Returns:
-        Deduplicated results
-    """
-    deduplicated = []
-    seen_content = set()
-
-    for result in results:
-        content = result['content'].strip().lower()
-
-        # Simple deduplication based on content (first 200 chars)
-        content_key = content[:200] if len(content) > 200 else content
-
-        if content_key not in seen_content:
-            deduplicated.append(result)
-            seen_content.add(content_key)
-
-    return deduplicated
-
-
-def format_context_for_llm(results: List[Dict[str, Any]]) -> str:
-    """
-    Format retrieved results into context string for LLM
-
-    Args:
-        results: List of retrieved results
-
-    Returns:
-        Formatted context string
-    """
-    if not results:
-        return "No relevant context found."
-
-    context_parts = []
-
-    for i, result in enumerate(results, 1):
-        context = result['content']
-        source = result['source']
-        score = result.get('combined_score', 0.0)
-
-        # Format result
-        part = f"[Context {i}] (Score: {score:.3f}, Source: {source})\n{context}"
-        context_parts.append(part)
-
-    return "\n\n".join(context_parts)
+    except Exception as e:
+        print(f"Error: {e}")
 
 
 if __name__ == "__main__":
-    # Example usage
-    query = "What is machine learning and how does it relate to artificial intelligence?"
-
-    print(f"Query: {query}")
-    print("Performing hybrid retrieval...")
-
-    results = hybrid_retrieval(query, limit=5)
-
-    if "error" in results:
-        print(f"Error: {results['error']}")
-    else:
-        print(f"Found {results['combined_results_count']} results")
-        print(f"Vector results: {results['vector_results_count']}")
-        print(f"Graph results: {results['graph_results_count']}")
-
-        if results['results']:
-            print("\nTop results:")
-            for i, result in enumerate(results['results'][:3], 1):
-                print(f"{i}. [{result['type']}] Score: {result['combined_score']:.3f}")
-                print(f"   Source: {result['source']}")
-                print(f"   Content: {result['content'][:100]}...")
-                print()
-
-            # Show formatted context
-            context = format_context_for_llm(results['results'][:3])
-            print("Formatted context for LLM:")
-            print(context)
+    main()
