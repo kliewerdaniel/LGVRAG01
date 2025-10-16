@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+sentence-transformers
+torch
+transformers
+networkx
+pyvis
+pdfminer.six
+markdown
+yaml
+helixdb

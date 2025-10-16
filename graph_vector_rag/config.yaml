@@ -1,0 +1,22 @@
+# Configuration for Graph + Vector RAG System
+
+# Document paths
+documents_dir: "documents"
+db_path: "data/helixdb.db"
+
+# Models (local only)
+embedding_model: "all-MiniLM-L6-v2"
+llm_model: "llama2:7b"  # Ollama model name
+extraction_model: "llama2:7b"  # Model for entity/relation extraction
+
+# Chunking settings
+chunk_size: 512
+chunk_overlap: 50
+
+# Database settings
+graph_collection: "knowledge_graph"
+vector_collection: "embeddings"
+
+# API settings
+api_host: "127.0.0.1"
+api_port: 8000
